@@ -1,0 +1,54 @@
+[workspace]
+resolver = "3"
+members = [
+    "crates/kou-core",
+    "crates/kou-renderer",
+    "crates/kou-events",
+    "crates/kou-style",
+    "crates/kou-layout",
+    "crates/kou-hooks",
+    "crates/kou-signals",
+    "crates/kou-macro",
+    "crates/kou-tui",
+    "crates/kou-web",
+    "crates/kou-native",
+    "crates/kou",
+    "examples/counter",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.85"
+license = "MIT OR Apache-2.0"
+publish = false
+
+[workspace.dependencies]
+# Internal crates
+kou-core     = { path = "crates/kou-core" }
+kou-renderer = { path = "crates/kou-renderer" }
+kou-events   = { path = "crates/kou-events" }
+kou-style    = { path = "crates/kou-style" }
+kou-layout   = { path = "crates/kou-layout" }
+kou-hooks    = { path = "crates/kou-hooks" }
+kou-signals  = { path = "crates/kou-signals" }
+kou-macro    = { path = "crates/kou-macro" }
+kou-tui      = { path = "crates/kou-tui" }
+kou-web      = { path = "crates/kou-web" }
+kou-native   = { path = "crates/kou-native" }
+kou          = { path = "crates/kou" }
+
+# Third-party
+slotmap    = "1.0"
+rustc-hash = "2.1"
+bitflags   = "2.6"
+taffy      = "0.10"
+crossterm  = "0.29"
+thiserror  = "2.0"
+
+[profile.dev]
+opt-level = 0
+
+[profile.release]
+lto = "thin"
+codegen-units = 1

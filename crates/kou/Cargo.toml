@@ -1,0 +1,25 @@
+[package]
+name = "kou"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "kou: React-like UI framework for Rust. Facade crate."
+
+[features]
+default = ["tui"]
+tui    = ["dep:kou-tui"]
+web    = ["dep:kou-web"]
+native = ["dep:kou-native"]
+
+[dependencies]
+kou-core     = { workspace = true }
+kou-renderer = { workspace = true }
+kou-events   = { workspace = true }
+kou-style    = { workspace = true }
+kou-hooks    = { workspace = true }
+
+kou-tui    = { workspace = true, optional = true }
+kou-web    = { workspace = true, optional = true }
+kou-native = { workspace = true, optional = true }

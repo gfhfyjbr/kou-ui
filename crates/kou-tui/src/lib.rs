@@ -1,0 +1,18 @@
+//! TUI renderer for kou.
+//!
+//! Owns the terminal, a `taffy` layout tree mirroring the host tree, and
+//! synthesizes [`DomEvent`]s from `crossterm` input.
+//!
+//! Large text (`Style::font_size > 1`) is rendered via the bundled 5×7
+//! bitmap font ([`font`]) and packed two pixels per terminal row using
+//! Unicode half-block characters — that gives roughly square "pixels"
+//! despite the 1:2 cell aspect ratio of typical terminals.
+
+#![deny(missing_debug_implementations)]
+
+pub mod font;
+mod renderer;
+
+pub use renderer::{LaunchError, LaunchOptions, TuiRenderer, launch, launch_with_options};
+
+pub use kou_renderer::HostId;

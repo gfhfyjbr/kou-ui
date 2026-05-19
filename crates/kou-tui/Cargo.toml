@@ -1,0 +1,21 @@
+[package]
+name = "kou-tui"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "Terminal renderer for kou (crossterm)."
+
+[dependencies]
+kou-core     = { workspace = true }
+kou-renderer = { workspace = true }
+kou-events   = { workspace = true }
+kou-style    = { workspace = true }
+kou-layout   = { workspace = true }
+
+slotmap    = { workspace = true }
+rustc-hash = { workspace = true }
+taffy      = { workspace = true }
+crossterm  = { workspace = true }
+thiserror  = { workspace = true }

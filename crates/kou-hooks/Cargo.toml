@@ -1,0 +1,11 @@
+[package]
+name = "kou-hooks"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "Hooks for kou: use_state, use_effect, use_memo, use_ref, use_context."
+
+[dependencies]
+kou-core = { workspace = true }

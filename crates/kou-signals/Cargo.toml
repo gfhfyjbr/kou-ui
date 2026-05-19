@@ -1,0 +1,11 @@
+[package]
+name = "kou-signals"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "Fine-grained reactive primitives (opt-in). Phase 3."
+
+[dependencies]
+kou-core = { workspace = true }

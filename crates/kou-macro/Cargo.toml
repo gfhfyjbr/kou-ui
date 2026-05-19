@@ -1,0 +1,13 @@
+[package]
+name = "kou-macro"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "rsx! { ... } proc-macro for kou. Phase 5."
+
+[lib]
+proc-macro = true
+
+[dependencies]
