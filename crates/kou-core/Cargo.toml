@@ -18,3 +18,8 @@ bitflags   = { workspace = true }
 
 [dev-dependencies]
 kou-hooks = { workspace = true }
+criterion = "0.7"
+
+[[bench]]
+name = "reconciler"
+harness = false

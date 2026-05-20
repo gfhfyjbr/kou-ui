@@ -89,6 +89,13 @@ impl ElementBuilder {
         )
     }
 
+    pub fn on_scroll<F>(self, cb: F) -> Self
+    where
+        F: Fn(&kou_events::DomEvent<kou_renderer::HostId>) + 'static,
+    {
+        self.on(EventKind::Scroll, EventHandler::new(EventKind::Scroll, cb))
+    }
+
     pub fn build(self) -> Element {
         Element::Host(Box::new(self.inner))
     }

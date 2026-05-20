@@ -14,6 +14,7 @@ members = [
     "crates/kou-native",
     "crates/kou",
     "examples/counter",
+    "examples/todo",
 ]
 
 [workspace.package]

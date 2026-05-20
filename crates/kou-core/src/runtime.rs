@@ -5,12 +5,15 @@
 //! scope's render. The reconciler then drains the queue, re-renders dirty
 //! scopes and produces a fresh batch of mutations.
 
-use std::any::Any;
+use std::any::{Any, TypeId};
 use std::cell::RefCell;
 use std::rc::Rc;
 
+use rustc_hash::FxHashMap;
 use slotmap::SlotMap;
 
+use crate::element::ContextValue;
+use crate::fiber::FiberId;
 use crate::scope::{HookStorage, ScopeId, ScopeState};
 
 /// Update closure operating on a single hook slot's `Any` payload.
@@ -32,12 +35,36 @@ impl std::fmt::Debug for PendingUpdate {
     }
 }
 
+/// Snapshot of a context value visible to the currently-rendering component:
+/// the [`FiberId`] of the providing fiber plus a clone of the value.
+pub struct ContextEntry {
+    pub provider: FiberId,
+    pub type_name: &'static str,
+    pub value: Box<dyn ContextValue>,
+}
+
+impl std::fmt::Debug for ContextEntry {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ContextEntry")
+            .field("provider", &self.provider)
+            .field("type_name", &self.type_name)
+            .finish()
+    }
+}
+
 /// Shared, single-threaded runtime state.
 #[derive(Debug, Default)]
 pub struct Runtime {
     pub scopes: SlotMap<ScopeId, ScopeState>,
     pub dirty: Vec<ScopeId>,
     pub updates: Vec<PendingUpdate>,
+    /// Contexts visible to the currently-rendering component. Populated by
+    /// the reconciler before each component render; drained by `use_context`.
+    pub current_contexts: FxHashMap<TypeId, ContextEntry>,
+    /// Subscriptions registered by `use_context` during the current render.
+    /// Reconciler flushes these into the provider fibers' subscriber sets
+    /// after the render completes.
+    pub pending_subscriptions: Vec<(FiberId, ScopeId)>,
 }
 
 impl Runtime {
@@ -149,20 +176,30 @@ thread_local! {
     static ACTIVE_RENDER: RefCell<Option<ActiveRender>> = const { RefCell::new(None) };
 }
 
-/// Install `ctx` as the active render for the duration of `f`.
+/// Install `ctx` as the active render for the duration of `f`. Returns the
+/// result of `f`, or a `Box<dyn Any + Send>` payload if `f` panicked.
 ///
-/// Hooks called inside `f` will resolve their target scope through it.
-pub fn with_active_render<R>(ctx: ActiveRender, f: impl FnOnce() -> R) -> R {
+/// The thread-local is always restored to its previous value, even on
+/// panic, so a failed component cannot leave the runtime in an
+/// inconsistent state.
+pub fn with_active_render<R>(ctx: ActiveRender, f: impl FnOnce() -> R) -> std::thread::Result<R> {
     ACTIVE_RENDER.with(|cell| {
         let prev = cell.borrow_mut().replace(ctx);
-        let result = std::panic::AssertUnwindSafe(f);
-        let result = std::panic::catch_unwind(result);
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(f));
         *cell.borrow_mut() = prev;
-        match result {
-            Ok(v) => v,
-            Err(p) => std::panic::resume_unwind(p),
-        }
+        result
     })
+}
+
+/// Extract a printable message from a `catch_unwind` payload.
+pub fn panic_message(payload: &(dyn std::any::Any + Send)) -> &str {
+    if let Some(message) = payload.downcast_ref::<&'static str>() {
+        message
+    } else if let Some(message) = payload.downcast_ref::<String>() {
+        message.as_str()
+    } else {
+        "<non-string panic payload>"
+    }
 }
 
 /// Run `f` with mutable access to the active scope's hook storage and the
@@ -188,4 +225,21 @@ pub fn with_active_hooks<R>(f: impl FnOnce(ScopeId, &mut HookStorage, &RuntimeHa
         .expect("active scope missing from runtime")
         .hooks;
     f(scope, hooks, &runtime)
+}
+
+/// Run `f` with a snapshot of the active render context: the rendering
+/// scope plus a clone of the [`RuntimeHandle`].
+///
+/// Unlike [`with_active_hooks`], `f` does *not* receive a borrow on the
+/// runtime — it can re-borrow the runtime as needed (for example, to look
+/// up contexts or register subscriptions).
+pub fn with_active_render_data<R>(f: impl FnOnce(ScopeId, &RuntimeHandle) -> R) -> R {
+    let (scope, runtime) = ACTIVE_RENDER.with(|cell| {
+        let ctx_ref = cell.borrow();
+        let ctx = ctx_ref
+            .as_ref()
+            .expect("hook called outside a component render");
+        (ctx.scope, ctx.runtime.clone())
+    });
+    f(scope, &runtime)
 }

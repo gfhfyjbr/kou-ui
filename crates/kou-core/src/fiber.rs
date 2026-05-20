@@ -12,13 +12,17 @@
 //! Fibers form a typical first-child / next-sibling tree threaded with parent
 //! back-pointers — see Phase-0/1 of `PLAN.md` for the relationship to React.
 
+use std::any::TypeId;
+
 use bitflags::bitflags;
+use rustc_hash::FxHashSet;
 use slotmap::new_key_type;
 
 use kou_events::EventKind;
 use kou_renderer::{AttrName, AttrValue, ElementTag};
 use kou_style::Style;
 
+use crate::element::ContextValue;
 use crate::scope::ScopeId;
 
 new_key_type! {
@@ -41,6 +45,10 @@ bitflags! {
         const CONTENT_RESET   = 1 << 3;
         const LISTENERS_DIRTY = 1 << 4;
         const SUBTREE_DIRTY   = 1 << 5;
+        /// The owning component panicked on its most recent render. The
+        /// renderer keeps the previous output on screen; an explicit
+        /// `<ErrorBoundary>` (Phase 4) will catch this flag.
+        const DID_ERROR       = 1 << 6;
     }
 }
 
@@ -48,7 +56,9 @@ bitflags! {
 pub enum FiberKind {
     Host {
         tag: ElementTag,
-        style: Style,
+        /// Boxed so [`FiberKind`] stays small as the public `Style` type
+        /// keeps growing (clippy: `large_enum_variant`).
+        style: Box<Style>,
         attrs: Vec<(AttrName, AttrValue)>,
         /// Distinct event kinds currently bound on this host.
         listener_kinds: Vec<EventKind>,
@@ -61,10 +71,16 @@ pub enum FiberKind {
     Component {
         scope: ScopeId,
         debug_name: &'static str,
-        type_id: std::any::TypeId,
+        type_id: TypeId,
         render: std::rc::Rc<dyn Fn() -> crate::element::Element>,
     },
     Fragment,
+    Context {
+        type_id: TypeId,
+        type_name: &'static str,
+        value: Box<dyn ContextValue>,
+        subscribers: FxHashSet<ScopeId>,
+    },
 }
 
 impl std::fmt::Debug for FiberKind {
@@ -88,6 +104,17 @@ impl std::fmt::Debug for FiberKind {
                 .field("debug_name", debug_name)
                 .finish_non_exhaustive(),
             FiberKind::Fragment => f.write_str("Fragment"),
+            FiberKind::Context {
+                type_id,
+                type_name,
+                subscribers,
+                ..
+            } => f
+                .debug_struct("Context")
+                .field("type_id", type_id)
+                .field("type_name", type_name)
+                .field("subscribers", &subscribers.len())
+                .finish_non_exhaustive(),
         }
     }
 }

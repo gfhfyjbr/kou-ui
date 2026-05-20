@@ -17,13 +17,15 @@ mod scope;
 
 pub use builder::{ElementBuilder, IntoElement, button, div, input, span, text};
 pub use commit::commit;
-pub use element::{Element, EventHandler, HostElement, component};
+pub use element::{
+    ContextElement, ContextValue, Element, EventHandler, HostElement, component, provide,
+};
 pub use fiber::{Fiber, FiberArena, FiberFlags, FiberId, FiberKind};
 pub use noop::NoOpRenderer;
 pub use reconciler::Reconciler;
 pub use runtime::{
-    ActiveRender, PendingUpdate, Runtime, RuntimeHandle, UpdateFn, with_active_hooks,
-    with_active_render,
+    ActiveRender, ContextEntry, PendingUpdate, Runtime, RuntimeHandle, UpdateFn,
+    panic_message, with_active_hooks, with_active_render, with_active_render_data,
 };
 pub use scope::{HookSlot, HookStorage, ScopeId, ScopeState};
 

@@ -9,7 +9,7 @@ pub use taffy::{
 
 use kou_style::{
     AlignItems, Dimension, Display, Edges, FlexDirection, FlexWrap, GapSize, JustifyContent,
-    Position, Style,
+    Overflow, Position, Style,
 };
 
 /// Convert a kou `Style` to a `taffy::Style` for layout computation.
@@ -113,6 +113,27 @@ pub fn to_taffy(style: &Style) -> taffy::Style {
             AlignItems::Baseline => taffy::AlignItems::Baseline,
         }),
         gap: gap_size(style.gap),
+        flex_grow: style.flex_grow.unwrap_or(0.0),
+        flex_shrink: style.flex_shrink.unwrap_or(1.0),
+        flex_basis: match style.flex_basis {
+            Some(Dimension::Length(px)) => taffy::Dimension::length(px),
+            Some(Dimension::Percent(pc)) => taffy::Dimension::percent(pc / 100.0),
+            Some(Dimension::Auto) | None => taffy::Dimension::auto(),
+        },
+        // Tell taffy about overflow so it populates `Layout::content_size`
+        // for clipped / scrollable boxes — the TUI renderer needs that
+        // number to clamp wheel-driven scroll offsets.
+        overflow: {
+            let taffy_overflow = match style.overflow {
+                Overflow::Visible => taffy::Overflow::Visible,
+                Overflow::Hidden => taffy::Overflow::Hidden,
+                Overflow::Scroll => taffy::Overflow::Scroll,
+            };
+            taffy::Point {
+                x: taffy_overflow,
+                y: taffy_overflow,
+            }
+        },
         ..Default::default()
     }
 }

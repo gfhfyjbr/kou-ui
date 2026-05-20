@@ -1,18 +1,23 @@
-//! Hooks for kou (Phase 1: `use_state`, `use_effect`).
+//! Hooks for kou.
 //!
 //! Hooks are plain functions that talk to the active component's hook tape
 //! via the runtime's thread-local handle. They must be called in the same
 //! order on every render — the storage indexes them by call sequence.
+//!
+//! Phase 1 surface: `use_state`, `use_effect`.
+//! Phase 2 surface adds: `use_memo`, `use_ref` (and, in a separate module,
+//! `use_context`).
 
 #![deny(missing_debug_implementations)]
 
-use std::cell::Cell;
+use std::any::TypeId;
+use std::cell::{Cell, RefCell};
 use std::fmt;
 use std::marker::PhantomData;
 use std::ops::Deref;
 use std::rc::Rc;
 
-use kou_core::{RuntimeHandle, ScopeId, with_active_hooks};
+use kou_core::{RuntimeHandle, ScopeId, with_active_hooks, with_active_render_data};
 
 // ── use_state ──────────────────────────────────────────────────────────────
 
@@ -188,7 +193,7 @@ where
     D: PartialEq + Clone + 'static,
     F: FnOnce(),
 {
-    let effect = Rc::new(std::cell::Cell::new(Some(effect)));
+    let effect = Rc::new(Cell::new(Some(effect)));
     let should_run = with_active_hooks(|_scope, hooks, _runtime| {
         let cell = hooks.next::<EffectCell, _>(|| EffectCell { last_deps: None });
         let new_box: Box<dyn DepsAny> = Box::new(deps.clone());
@@ -199,7 +204,161 @@ where
         cell.last_deps = Some(new_box);
         changed
     });
-    if should_run && let Some(f) = effect.take() {
-        f();
+    if should_run && let Some(callback) = effect.take() {
+        callback();
     }
+}
+
+// ── use_memo ───────────────────────────────────────────────────────────────
+
+/// Storage cell for a memo hook: the last-seen dependency tuple plus the
+/// cached value.
+struct MemoCell<D, T> {
+    deps: D,
+    value: T,
+}
+
+impl<D, T> fmt::Debug for MemoCell<D, T>
+where
+    D: fmt::Debug,
+    T: fmt::Debug,
+{
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("MemoCell")
+            .field("deps", &self.deps)
+            .field("value", &self.value)
+            .finish()
+    }
+}
+
+/// Cache the result of `compute` keyed by `deps`. The closure runs on the
+/// first render and every time `deps` changes; otherwise the previously
+/// produced value is cloned.
+pub fn use_memo<T, D, F>(deps: D, compute: F) -> T
+where
+    T: Clone + 'static,
+    D: PartialEq + Clone + 'static,
+    F: FnOnce() -> T,
+{
+    let compute = Cell::new(Some(compute));
+    with_active_hooks(|_scope, hooks, _runtime| {
+        let cell = hooks.next::<MemoCell<D, T>, _>(|| {
+            let initial = compute.take().expect("compute taken twice on init");
+            let value = initial();
+            MemoCell {
+                deps: deps.clone(),
+                value,
+            }
+        });
+        if cell.deps != deps {
+            let recompute = compute.take().expect("compute taken twice on deps change");
+            cell.deps = deps.clone();
+            cell.value = recompute();
+        }
+        cell.value.clone()
+    })
+}
+
+// ── use_ref ────────────────────────────────────────────────────────────────
+
+/// A render-stable mutable cell.
+///
+/// Cloning a [`Ref`] returns another handle to the same underlying cell.
+/// Mutating the contained value via [`Ref::set`] / [`Ref::borrow_mut`] does
+/// **not** mark the owning component as dirty — that's the whole point of
+/// `use_ref`: bypass the reactive system when you need raw imperative state
+/// (a focus target, an interval handle, a draft buffer, …).
+pub struct Ref<T> {
+    inner: Rc<RefCell<T>>,
+}
+
+impl<T> Clone for Ref<T> {
+    fn clone(&self) -> Self {
+        Self {
+            inner: Rc::clone(&self.inner),
+        }
+    }
+}
+
+impl<T> fmt::Debug for Ref<T> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Ref").finish_non_exhaustive()
+    }
+}
+
+impl<T> Ref<T> {
+    pub fn borrow(&self) -> std::cell::Ref<'_, T> {
+        self.inner.borrow()
+    }
+
+    pub fn borrow_mut(&self) -> std::cell::RefMut<'_, T> {
+        self.inner.borrow_mut()
+    }
+
+    pub fn set(&self, value: T) {
+        *self.inner.borrow_mut() = value;
+    }
+}
+
+impl<T> Ref<T>
+where
+    T: Clone,
+{
+    /// Convenience: returns a clone of the contained value.
+    pub fn get(&self) -> T {
+        self.inner.borrow().clone()
+    }
+}
+
+/// Storage cell for a `use_ref` hook — a single `Rc<RefCell<T>>` shared
+/// between every render of the owning component.
+struct RefCell1<T>(Rc<RefCell<T>>);
+
+impl<T> fmt::Debug for RefCell1<T> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("RefCell1").finish_non_exhaustive()
+    }
+}
+
+/// Allocate a mutable cell on first render and return a stable handle to it
+/// every render after.
+pub fn use_ref<T, F>(init: F) -> Ref<T>
+where
+    T: 'static,
+    F: FnOnce() -> T,
+{
+    let init = Cell::new(Some(init));
+    with_active_hooks(|_scope, hooks, _runtime| {
+        let cell = hooks.next::<RefCell1<T>, _>(|| {
+            let factory = init.take().expect("init taken twice");
+            RefCell1(Rc::new(RefCell::new(factory())))
+        });
+        Ref {
+            inner: Rc::clone(&cell.0),
+        }
+    })
+}
+
+// ── use_context ────────────────────────────────────────────────────────────
+
+/// Read the nearest [`provide`](kou_core::provide)-d value of type `T`.
+///
+/// Returns `None` if no ancestor provides `T`. Subscribes the current
+/// component to the providing fiber, so a fresh value re-renders the reader.
+///
+/// `use_context` does **not** take a hook slot — unlike `use_state`, it can
+/// be called conditionally without breaking the rules-of-hooks invariant.
+/// The subscription is rebuilt from scratch on every render.
+pub fn use_context<T>() -> Option<T>
+where
+    T: Clone + 'static,
+{
+    with_active_render_data(|scope, runtime| {
+        let mut inner = runtime.inner.borrow_mut();
+        let entry = inner.current_contexts.get(&TypeId::of::<T>())?;
+        let cloned = entry.value.as_any().downcast_ref::<T>()?.clone();
+        let provider = entry.provider;
+        inner.pending_subscriptions.push((provider, scope));
+        Some(cloned)
+    })
 }

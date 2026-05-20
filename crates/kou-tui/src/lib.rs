@@ -16,3 +16,11 @@ mod renderer;
 pub use renderer::{LaunchError, LaunchOptions, TuiRenderer, launch, launch_with_options};
 
 pub use kou_renderer::HostId;
+
+/// Current size of the controlling terminal (`(cols, rows)`).
+///
+/// Falls back to `(80, 24)` when the underlying syscall fails — the same
+/// default the renderer uses, so callers always see consistent numbers.
+pub fn terminal_size() -> (u16, u16) {
+    crossterm::terminal::size().unwrap_or((80, 24))
+}

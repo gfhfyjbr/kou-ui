@@ -8,7 +8,7 @@
 
 pub use kou_core::{
     Element, ElementBuilder, EventHandler, IntoElement, NoOpRenderer, Reconciler, RuntimeHandle,
-    button, component, div, input, span, text,
+    button, component, div, input, provide, span, text,
 };
 pub use kou_events as events;
 pub use kou_renderer as renderer;
@@ -30,7 +30,9 @@ pub mod prelude {
     pub use crate::events::{DomEvent, EventKind, Key, KeyKind, Modifiers, MouseButton};
     pub use crate::style::{Color, Dimension, Style};
     pub use crate::{
-        Element, ElementBuilder, IntoElement, button, component, div, input, span, text,
+        Element, ElementBuilder, IntoElement, button, component, div, input, provide, span, text,
     };
-    pub use kou_hooks::{Setter, State, use_effect, use_state};
+    pub use kou_hooks::{
+        Ref, Setter, State, use_context, use_effect, use_memo, use_ref, use_state,
+    };
 }

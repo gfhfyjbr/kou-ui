@@ -28,6 +28,16 @@ pub struct Style {
     pub justify_content: JustifyContent,
     pub align_items: AlignItems,
     pub gap: GapSize,
+    /// `flex-grow` — how much of the parent's free main-axis space this
+    /// child should claim. `None` keeps the taffy default (`0`, no growth).
+    pub flex_grow: Option<f32>,
+    /// `flex-shrink` — how aggressively this child gives up its size when
+    /// the parent runs out of room. `None` keeps the taffy/CSS default
+    /// (`1`).
+    pub flex_shrink: Option<f32>,
+    /// `flex-basis` — the child's hypothetical main-axis size before
+    /// grow/shrink kicks in. `None` ≡ `auto`.
+    pub flex_basis: Option<Dimension>,
 
     // ── Visual ──
     pub background: Option<Color>,
@@ -42,6 +52,22 @@ pub struct Style {
     // ── Position ──
     pub position: Position,
     pub inset: Edges,
+
+    /// Whether descendants that fall outside this box should be rendered
+    /// (`Visible`, default) or clipped (`Hidden`).
+    ///
+    /// Layout-wise the box still occupies its computed size — `Hidden`
+    /// only affects painting: the TUI / Web renderer drops cells outside
+    /// the box.
+    pub overflow: Overflow,
+
+    /// Horizontal scroll offset in logical pixels. The renderer shifts
+    /// every descendant of this box left by `scroll_x`. Layout itself
+    /// is unaffected — this is a paint-time translation only and must be
+    /// paired with `overflow = Hidden` to do anything useful.
+    pub scroll_x: f32,
+    /// Vertical scroll offset (see [`Style::scroll_x`]).
+    pub scroll_y: f32,
 }
 
 impl Style {
@@ -75,8 +101,45 @@ impl Style {
         self
     }
 
+    pub fn min_width(mut self, value: impl Into<Dimension>) -> Self {
+        self.min_width = Some(value.into());
+        self
+    }
+
+    pub fn min_height(mut self, value: impl Into<Dimension>) -> Self {
+        self.min_height = Some(value.into());
+        self
+    }
+
+    pub fn max_width(mut self, value: impl Into<Dimension>) -> Self {
+        self.max_width = Some(value.into());
+        self
+    }
+
+    pub fn max_height(mut self, value: impl Into<Dimension>) -> Self {
+        self.max_height = Some(value.into());
+        self
+    }
+
     pub fn padding(mut self, p: f32) -> Self {
         self.padding = Edges::all(p);
+        self
+    }
+
+    /// Set left/right padding only, preserving the current vertical
+    /// padding. Useful for buttons where you want wide horizontal
+    /// breathing room without growing the row taller.
+    pub fn padding_x(mut self, value: f32) -> Self {
+        self.padding.left = value;
+        self.padding.right = value;
+        self
+    }
+
+    /// Set top/bottom padding only, preserving the current horizontal
+    /// padding.
+    pub fn padding_y(mut self, value: f32) -> Self {
+        self.padding.top = value;
+        self.padding.bottom = value;
         self
     }
 
@@ -131,6 +194,51 @@ impl Style {
         self.flex_direction = d;
         self
     }
+
+    pub fn flex_grow(mut self, value: f32) -> Self {
+        self.flex_grow = Some(value);
+        self
+    }
+
+    pub fn flex_shrink(mut self, value: f32) -> Self {
+        self.flex_shrink = Some(value);
+        self
+    }
+
+    pub fn flex_basis(mut self, value: impl Into<Dimension>) -> Self {
+        self.flex_basis = Some(value.into());
+        self
+    }
+
+    pub fn overflow(mut self, value: Overflow) -> Self {
+        self.overflow = value;
+        self
+    }
+
+    pub fn scroll_x(mut self, value: f32) -> Self {
+        self.scroll_x = value;
+        self
+    }
+
+    pub fn scroll_y(mut self, value: f32) -> Self {
+        self.scroll_y = value;
+        self
+    }
+}
+
+/// What to do with content that overflows a box.
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub enum Overflow {
+    /// Render every descendant, regardless of whether it leaves the box.
+    #[default]
+    Visible,
+    /// Clip descendants at the box boundary.
+    Hidden,
+    /// Clip descendants AND let the renderer scroll them in response to
+    /// wheel / trackpad events. The container becomes a scroll viewport
+    /// without the application having to maintain its own
+    /// `use_state` + `on_scroll` plumbing.
+    Scroll,
 }
 
 #[derive(Copy, Clone, Debug, Default, PartialEq)]

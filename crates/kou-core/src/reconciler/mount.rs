@@ -1,0 +1,297 @@
+//! Initial-mount path: walk an [`Element`] tree, create fibers and emit the
+//! mutations that materialize the host nodes for the first time.
+
+use std::rc::Rc;
+
+use kou_events::EventKind;
+use kou_renderer::{HostId, Mutation, Renderer};
+use rustc_hash::FxHashSet;
+
+use crate::element::{ComponentElement, ContextElement, Element, HostElement};
+use crate::fiber::{Fiber, FiberFlags, FiberId, FiberKind};
+use crate::runtime::{ActiveRender, panic_message, with_active_render};
+use crate::scope::{ScopeId, ScopeState};
+
+use super::Reconciler;
+
+/// How to attach the freshly-mounted subtree's top-level host node to its
+/// parent host node.
+///
+/// `Append` (the default) emits `Mutation::AppendChild { parent, child }`
+/// for the new host. `Skip` leaves that to the caller — used by the keyed
+/// diff, which needs to decide between `AppendChild` and `InsertBefore`.
+#[derive(Copy, Clone, Eq, PartialEq, Debug)]
+pub(super) enum Attach {
+    Append,
+    Skip,
+}
+
+impl<R> Reconciler<R>
+where
+    R: Renderer,
+{
+    /// Translate `element` into a fiber subtree and emit mutations to attach
+    /// it under `parent_host`. Returns the id of the freshly created root
+    /// fiber of the subtree.
+    pub(crate) fn create_and_commit(
+        &mut self,
+        element: Element,
+        parent_fiber: Option<FiberId>,
+        parent_host: HostId,
+    ) -> FiberId {
+        self.create_subtree(element, parent_fiber, parent_host, Attach::Append)
+    }
+
+    /// Same as [`create_and_commit`](Self::create_and_commit) but exposes the
+    /// `attach` strategy. `Attach::Skip` leaves the top-level
+    /// `AppendChild` to the caller (needed by the keyed diff).
+    pub(super) fn create_subtree(
+        &mut self,
+        element: Element,
+        parent_fiber: Option<FiberId>,
+        parent_host: HostId,
+        attach: Attach,
+    ) -> FiberId {
+        match element {
+            Element::Host(boxed) => self.mount_host(*boxed, parent_fiber, parent_host, attach),
+            Element::Text(value) => self.mount_text(value, parent_fiber, parent_host, attach),
+            Element::Component(boxed) => self.mount_component(*boxed, parent_fiber, parent_host),
+            Element::Fragment(children) => self.mount_fragment(children, parent_fiber, parent_host),
+            Element::Context(boxed) => self.mount_context(*boxed, parent_fiber, parent_host),
+        }
+    }
+
+    fn mount_host(
+        &mut self,
+        element: HostElement,
+        parent_fiber: Option<FiberId>,
+        parent_host: HostId,
+        attach: Attach,
+    ) -> FiberId {
+        let HostElement {
+            tag,
+            style,
+            attrs,
+            listeners,
+            children,
+            key,
+        } = element;
+        let host = self.fresh_host_id();
+        let listener_kinds: Vec<EventKind> =
+            listeners.iter().map(|listener| listener.kind).collect();
+
+        self.push_mutation(Mutation::CreateElement { id: host, tag });
+        self.push_mutation(Mutation::SetStyle {
+            id: host,
+            style: style.clone(),
+        });
+        for (name, value) in &attrs {
+            self.push_mutation(Mutation::SetAttribute {
+                id: host,
+                name: name.clone(),
+                value: value.clone(),
+            });
+        }
+        for kind in &listener_kinds {
+            self.push_mutation(Mutation::AttachListener {
+                id: host,
+                kind: *kind,
+            });
+        }
+        if attach == Attach::Append {
+            self.push_mutation(Mutation::AppendChild {
+                parent: parent_host,
+                child: host,
+            });
+        }
+
+        let mut fiber = Fiber::new(
+            FiberKind::Host {
+                tag,
+                style: Box::new(style),
+                attrs,
+                listener_kinds,
+                listeners,
+            },
+            key,
+        );
+        fiber.host_id = Some(host);
+        fiber.parent = parent_fiber;
+        let id = self.arena.insert(fiber);
+        self.flag_and_bubble(id, FiberFlags::PLACEMENT);
+
+        let mut child_ids = Vec::with_capacity(children.len());
+        for child in children {
+            child_ids.push(self.create_and_commit(child, Some(id), host));
+        }
+        self.link_children(id, &child_ids);
+        id
+    }
+
+    fn mount_text(
+        &mut self,
+        value: String,
+        parent_fiber: Option<FiberId>,
+        parent_host: HostId,
+        attach: Attach,
+    ) -> FiberId {
+        let host = self.fresh_host_id();
+        self.push_mutation(Mutation::CreateText {
+            id: host,
+            text: value.clone(),
+        });
+        if attach == Attach::Append {
+            self.push_mutation(Mutation::AppendChild {
+                parent: parent_host,
+                child: host,
+            });
+        }
+        let mut fiber = Fiber::new(FiberKind::Text { value }, None);
+        fiber.host_id = Some(host);
+        fiber.parent = parent_fiber;
+        let id = self.arena.insert(fiber);
+        self.flag_and_bubble(id, FiberFlags::PLACEMENT);
+        id
+    }
+
+    fn mount_component(
+        &mut self,
+        element: ComponentElement,
+        parent_fiber: Option<FiberId>,
+        parent_host: HostId,
+    ) -> FiberId {
+        let ComponentElement {
+            type_id,
+            debug_name,
+            render,
+            key,
+        } = element;
+        let scope = {
+            let mut runtime = self.runtime.inner.borrow_mut();
+            runtime.scopes.insert(ScopeState::new())
+        };
+        let mut fiber = Fiber::new(
+            FiberKind::Component {
+                scope,
+                debug_name,
+                type_id,
+                render: render.clone(),
+            },
+            key,
+        );
+        fiber.parent = parent_fiber;
+        let id = self.arena.insert(fiber);
+
+        let rendered = self.run_component_for(id, scope, &render);
+        let child_id = self.create_and_commit(rendered, Some(id), parent_host);
+        self.link_children(id, &[child_id]);
+        id
+    }
+
+    fn mount_fragment(
+        &mut self,
+        children: Vec<Element>,
+        parent_fiber: Option<FiberId>,
+        parent_host: HostId,
+    ) -> FiberId {
+        let mut fiber = Fiber::new(FiberKind::Fragment, None);
+        fiber.parent = parent_fiber;
+        let id = self.arena.insert(fiber);
+        let mut child_ids = Vec::with_capacity(children.len());
+        for child in children {
+            child_ids.push(self.create_and_commit(child, Some(id), parent_host));
+        }
+        self.link_children(id, &child_ids);
+        id
+    }
+
+    fn mount_context(
+        &mut self,
+        element: ContextElement,
+        parent_fiber: Option<FiberId>,
+        parent_host: HostId,
+    ) -> FiberId {
+        let ContextElement {
+            type_id,
+            type_name,
+            value,
+            children,
+        } = element;
+        let mut fiber = Fiber::new(
+            FiberKind::Context {
+                type_id,
+                type_name,
+                value,
+                subscribers: FxHashSet::default(),
+            },
+            None,
+        );
+        fiber.parent = parent_fiber;
+        let id = self.arena.insert(fiber);
+        let mut child_ids = Vec::with_capacity(children.len());
+        for child in children {
+            child_ids.push(self.create_and_commit(child, Some(id), parent_host));
+        }
+        self.link_children(id, &child_ids);
+        id
+    }
+
+    /// Install a fresh hook cursor for `scope` and invoke `render_fn` under
+    /// the active-render thread-local.
+    ///
+    /// A render panic is caught, logged, and turned into an empty
+    /// `Fragment` so the rest of the tree keeps working. The fiber is
+    /// tagged with [`FiberFlags::DID_ERROR`] for later `<ErrorBoundary>`
+    /// handling (Phase 4).
+    pub(crate) fn run_component_for(
+        &mut self,
+        fiber_id: FiberId,
+        scope: ScopeId,
+        render_fn: &Rc<dyn Fn() -> Element>,
+    ) -> Element {
+        self.prepare_contexts_for_fiber(fiber_id);
+        self.unsubscribe_scope_from_providers(scope);
+        {
+            let mut runtime = self.runtime.inner.borrow_mut();
+            runtime
+                .scopes
+                .get_mut(scope)
+                .expect("scope present")
+                .hooks
+                .begin_render();
+        }
+        let context = ActiveRender {
+            scope,
+            runtime: self.runtime.clone(),
+        };
+        let render = render_fn.clone();
+        let outcome = with_active_render(context, move || render());
+        {
+            let mut runtime = self.runtime.inner.borrow_mut();
+            runtime
+                .scopes
+                .get_mut(scope)
+                .expect("scope present")
+                .hooks
+                .end_render();
+        }
+        self.flush_pending_subscriptions();
+
+        match outcome {
+            Ok(element) => {
+                self.arena[fiber_id].flags.remove(FiberFlags::DID_ERROR);
+                element
+            }
+            Err(payload) => {
+                let debug_name = match &self.arena[fiber_id].kind {
+                    FiberKind::Component { debug_name, .. } => *debug_name,
+                    _ => "<non-component fiber>",
+                };
+                let message = panic_message(&*payload);
+                eprintln!("kou: component `{debug_name}` panicked: {message}");
+                self.flag_and_bubble(fiber_id, FiberFlags::DID_ERROR);
+                Element::Fragment(Vec::new())
+            }
+        }
+    }
+}

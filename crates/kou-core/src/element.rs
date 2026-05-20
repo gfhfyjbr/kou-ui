@@ -3,6 +3,7 @@
 //! Components return `Element`. The reconciler turns elements into fibers, and
 //! fibers into [`Mutation`](kou_renderer::Mutation)s for the host.
 
+use std::any::{Any, TypeId};
 use std::fmt;
 use std::rc::Rc;
 
@@ -60,6 +61,8 @@ pub enum Element {
     Component(Box<ComponentElement>),
     Text(String),
     Fragment(Vec<Element>),
+    /// A context provider — see [`provide`].
+    Context(Box<ContextElement>),
 }
 
 impl Element {
@@ -111,9 +114,74 @@ where
     F: Fn() -> Element + 'static + Copy,
 {
     Element::Component(Box::new(ComponentElement {
-        type_id: std::any::TypeId::of::<F>(),
+        type_id: TypeId::of::<F>(),
         debug_name: std::any::type_name::<F>(),
         render: Rc::new(f),
         key: None,
+    }))
+}
+
+// ── Context provider ───────────────────────────────────────────────────────
+
+/// Dynamically-typed, cloneable context value.
+///
+/// `ContextValue` is implemented automatically for every `T: Clone + 'static`.
+/// The framework boxes the trait object so it can travel through generic
+/// reconciler code that doesn't know `T`. The static `type_name` is kept
+/// alongside the box as a plain `&'static str` (see [`ContextElement`]),
+/// which avoids dragging that method into the trait's vtable.
+pub trait ContextValue: Any {
+    /// Clone the value into a fresh box. Used when the reconciler needs to
+    /// hand a snapshot to subscribers without consuming the provider's copy.
+    fn clone_box(&self) -> Box<dyn ContextValue>;
+    fn as_any(&self) -> &dyn Any;
+}
+
+impl<T> ContextValue for T
+where
+    T: Clone + 'static,
+{
+    fn clone_box(&self) -> Box<dyn ContextValue> {
+        Box::new(self.clone())
+    }
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+}
+
+/// A context provider — wraps a value of type `T` and makes it visible to
+/// every descendant via [`kou_hooks::use_context::<T>()`].
+pub struct ContextElement {
+    pub type_id: TypeId,
+    pub type_name: &'static str,
+    pub value: Box<dyn ContextValue>,
+    pub children: Vec<Element>,
+}
+
+impl fmt::Debug for ContextElement {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ContextElement")
+            .field("type_id", &self.type_id)
+            .field("type_name", &self.type_name)
+            .field("children", &self.children)
+            .finish()
+    }
+}
+
+/// Construct a context provider element.
+///
+/// ```ignore
+/// use kou::prelude::*;
+/// provide(MyTheme::Dark, vec![Header().build(), Body().build()])
+/// ```
+pub fn provide<T>(value: T, children: Vec<Element>) -> Element
+where
+    T: Clone + 'static,
+{
+    Element::Context(Box::new(ContextElement {
+        type_id: TypeId::of::<T>(),
+        type_name: std::any::type_name::<T>(),
+        value: Box::new(value),
+        children,
     }))
 }
