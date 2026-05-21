@@ -7,6 +7,10 @@
 //! Phase 1 surface: `use_state`, `use_effect`.
 //! Phase 2 surface adds: `use_memo`, `use_ref` (and, in a separate module,
 //! `use_context`).
+//! Phase 1.5 surface adds: lifecycle helpers (`use_mounted`, `use_on_unmount`,
+//! `use_timeout`, `use_interval`, `use_animation_frame`) and DOM-flavored
+//! hooks (`use_node_ref`, `use_focus`, `use_focus_within`, `use_window_size`,
+//! `use_media_query`, `use_controlled_input`).
 
 #![deny(missing_debug_implementations)]
 
@@ -17,7 +21,23 @@ use std::marker::PhantomData;
 use std::ops::Deref;
 use std::rc::Rc;
 
-use kou_core::{RuntimeHandle, ScopeId, with_active_hooks, with_active_render_data};
+use kou_core::{NodeRef, RuntimeHandle, ScopeId, with_active_hooks, with_active_render_data};
+use kou_events::DomEvent;
+use kou_renderer::HostId;
+
+use crate::element::EventHandlerFn;
+
+mod element {
+    //! Type alias mirroring `kou_core::element::EventCallback` — re-introduced
+    //! here so `use_controlled_input` returns the exact same shape the
+    //! builder accepts via `ElementBuilder::on`.
+    use std::rc::Rc;
+
+    use kou_events::DomEvent;
+    use kou_renderer::HostId;
+
+    pub type EventHandlerFn = Rc<dyn Fn(&DomEvent<HostId>)>;
+}
 
 // ── use_state ──────────────────────────────────────────────────────────────
 
@@ -361,4 +381,183 @@ where
         inner.pending_subscriptions.push((provider, scope));
         Some(cloned)
     })
+}
+
+// ── Lifecycle / timer helpers ──────────────────────────────────────────────
+
+/// Run `cb` exactly once, on the component's first render.
+///
+/// Implemented on top of [`use_effect`] with an empty (unit) dependency tuple:
+/// the deps never change after the first render, so the effect fires once.
+pub fn use_mounted<F>(cb: F)
+where
+    F: FnOnce() + 'static,
+{
+    let cb_cell = Cell::new(Some(cb));
+    use_effect((), move || {
+        if let Some(cb) = cb_cell.take() {
+            cb();
+        }
+    });
+}
+
+/// Drop guard whose [`Drop`] impl runs the user callback. Stored in a
+/// `use_ref` slot so it lives for as long as the owning fiber.
+struct UnmountGuard {
+    cleanup: Option<Box<dyn FnOnce()>>,
+}
+
+impl fmt::Debug for UnmountGuard {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("UnmountGuard").finish_non_exhaustive()
+    }
+}
+
+impl UnmountGuard {
+    fn new<F: FnOnce() + 'static>(cb: F) -> Self {
+        Self {
+            cleanup: Some(Box::new(cb)),
+        }
+    }
+}
+
+impl Drop for UnmountGuard {
+    fn drop(&mut self) {
+        if let Some(cb) = self.cleanup.take() {
+            cb();
+        }
+    }
+}
+
+/// Register `cb` to fire when the owning component unmounts.
+///
+/// Implemented via a [`Drop`] guard parked in a [`use_ref`] slot — the guard
+/// is constructed once on first render and stays alive across renders. When
+/// the fiber's hook storage is dropped (on unmount), the guard's `Drop` runs
+/// the callback. This survives panics in render: as long as the hook tape
+/// itself unwinds, the cleanup still runs.
+pub fn use_on_unmount<F>(cb: F)
+where
+    F: FnOnce() + 'static,
+{
+    // Wrap the callback so only the first render's instance is moved into
+    // the guard — subsequent renders see a populated slot and skip init.
+    let cell = Cell::new(Some(cb));
+    use_ref(move || {
+        let cb = cell
+            .take()
+            .expect("use_ref init must run only once per component");
+        UnmountGuard::new(cb)
+    });
+}
+
+/// Run `cb` once after `ms` milliseconds.
+///
+/// Phase 1.5 stub: the runtime doesn't yet own a scheduler, so this is a
+/// no-op. Phase 3+ will route the registration through
+/// `kou-core`'s runtime so the timeout cancels cleanly on unmount.
+pub fn use_timeout<F>(_ms: u32, _cb: F)
+where
+    F: FnOnce() + 'static,
+{
+    // TODO Phase 3+: register with the kou-core runtime scheduler.
+}
+
+/// Run `cb` every `ms` milliseconds.
+///
+/// Phase 1.5 stub — see [`use_timeout`].
+pub fn use_interval<F>(_ms: u32, _cb: F)
+where
+    F: Fn() + 'static,
+{
+    // TODO Phase 3+: register with the kou-core runtime scheduler.
+}
+
+/// Run `cb` on every animation frame, passing the high-resolution timestamp
+/// (DOMHighResTimeStamp, in milliseconds) of the frame.
+///
+/// Phase 1.5 stub — full implementation plugs into the platform's
+/// `requestAnimationFrame` / `winit::ControlFlow` in Phase 4.5/6.
+pub fn use_animation_frame<F>(_cb: F)
+where
+    F: Fn(f64) + 'static,
+{
+    // TODO Phase 4.5/6: hook into platform requestAnimationFrame / winit.
+}
+
+// ── DOM-flavored hooks ─────────────────────────────────────────────────────
+
+/// Allocate a [`NodeRef`] once on first render and return a stable clone of
+/// the same handle every render. Pair with
+/// [`ElementBuilder::node_ref`](kou_core::ElementBuilder::node_ref).
+pub fn use_node_ref() -> NodeRef {
+    let cell = use_ref(NodeRef::new);
+    cell.borrow().clone()
+}
+
+/// Whether the given node currently has keyboard focus.
+///
+/// Phase 1.5 stub — the renderer's focus tracker isn't wired into hooks yet.
+/// Returns a render-stable [`Ref<bool>`] that always reads `false`. Real
+/// implementation lands in Phase 2.5 once `Renderer::focused_node()` is
+/// observable from user space.
+pub fn use_focus(_node_ref: &NodeRef) -> Ref<bool> {
+    use_ref(|| false)
+}
+
+/// Whether the given node or any of its descendants currently has focus.
+///
+/// Phase 1.5 stub — see [`use_focus`].
+pub fn use_focus_within(_node_ref: &NodeRef) -> Ref<bool> {
+    use_ref(|| false)
+}
+
+/// Current window / viewport size in logical pixels.
+///
+/// Phase 1.5 stub — returns `(0, 0)`. The TUI renderer exposes
+/// `kou::tui::terminal_size()` today; future work routes it through this
+/// hook so resize triggers a re-render.
+pub fn use_window_size() -> Ref<(u32, u32)> {
+    use_ref(|| (0u32, 0u32))
+}
+
+/// Whether the given CSS media query matches.
+///
+/// Phase 1.5 stub — always reports `false`. The web renderer will wire this
+/// to `window.matchMedia` in Phase 4.
+pub fn use_media_query(_query: &str) -> Ref<bool> {
+    use_ref(|| false)
+}
+
+/// Controlled text input helper.
+///
+/// Returns the current value (as a [`State<String>`] snapshot) and an
+/// [`EventHandlerFn`] you pass to
+/// [`ElementBuilder::on(EventKind::Input, …)`](kou_core::ElementBuilder::on).
+/// The handler reads the input's reported value and writes it back via the
+/// state setter — making the input *controlled* (the model wins on every
+/// render).
+///
+/// ```ignore
+/// let (value, on_input) = use_controlled_input("");
+/// input()
+///     .text()
+///     .value(value.borrow().clone())
+///     .on(EventKind::Input, on_input);
+/// ```
+pub fn use_controlled_input(
+    initial: impl Into<String>,
+) -> (State<String>, EventHandlerFn) {
+    let initial = Cell::new(Some(initial.into()));
+    let (value, setter) = use_state(|| {
+        initial
+            .take()
+            .expect("initial value taken twice on first render")
+    });
+    let handler: EventHandlerFn = Rc::new(move |event: &DomEvent<HostId>| {
+        if let DomEvent::Input(input_event) = event {
+            setter.set(input_event.value.clone());
+        }
+    });
+    (value, handler)
 }

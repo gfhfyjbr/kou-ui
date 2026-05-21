@@ -19,7 +19,7 @@ use rustc_hash::FxHashSet;
 use slotmap::new_key_type;
 
 use kou_events::EventKind;
-use kou_renderer::{AttrName, AttrValue, ElementTag};
+use kou_renderer::{AttrName, AttrValue, ElementTag, PropMode};
 use kou_style::Style;
 
 use crate::element::ContextValue;
@@ -59,11 +59,16 @@ pub enum FiberKind {
         /// Boxed so [`FiberKind`] stays small as the public `Style` type
         /// keeps growing (clippy: `large_enum_variant`).
         style: Box<Style>,
-        attrs: Vec<(AttrName, AttrValue)>,
+        attrs: Vec<(AttrName, AttrValue, PropMode)>,
         /// Distinct event kinds currently bound on this host.
         listener_kinds: Vec<EventKind>,
         /// Cloned per-render so listeners survive into commit and dispatch.
         listeners: Vec<crate::element::EventHandler>,
+        /// Optional ref handle — `set_host_id`'d on mount, `clear`'d on
+        /// unmount.
+        node_ref: Option<crate::node_ref::NodeRef>,
+        /// `dangerouslySetInnerHTML` payload from the last render.
+        inner_html: Option<String>,
     },
     Text {
         value: String,

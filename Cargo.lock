@@ -266,6 +266,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "form"
+version = "0.1.0"
+dependencies = [
+ "kou",
+]
+
+[[package]]
 name = "futures-core"
 version = "0.3.32"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -373,6 +380,8 @@ name = "kou-hooks"
 version = "0.1.0"
 dependencies = [
  "kou-core",
+ "kou-events",
+ "kou-renderer",
 ]
 
 [[package]]
@@ -413,6 +422,10 @@ dependencies = [
 [[package]]
 name = "kou-style"
 version = "0.1.0"
+dependencies = [
+ "bitflags",
+ "rustc-hash",
+]
 
 [[package]]
 name = "kou-tui"

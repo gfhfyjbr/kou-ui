@@ -6,205 +6,79 @@
 //! Event payloads carry a generic node id (`Id`) — the host's identifier for
 //! the event target. `kou-core` then maps it back to a fiber and invokes the
 //! attached listener.
+//!
+//! ## Module map
+//!
+//! - [`kind`] — the [`EventKind`] discriminant used to attach/detach listeners.
+//! - [`meta`] — [`EventMeta`] (bubbling / propagation / default-prevented flags).
+//! - [`dom_event`] — the top-level [`DomEvent`] enum.
+//! - Per-category payloads: [`pointer`], [`mouse`], [`wheel`], [`touch`],
+//!   [`keyboard`], [`input`], [`composition`], [`form`], [`focus`], [`scroll`],
+//!   [`clipboard`], [`drag`], [`selection`], [`animation`], [`transition`],
+//!   [`toggle`], [`media`], [`resource`], [`window`], [`mounted`], [`custom`],
+//!   [`click`].
+//! - [`modifiers`] — keyboard modifier and button bitmaps.
+//! - [`listener`] — `addEventListener`-style options.
+//! - [`converter`] — `EventConverter` trait for renderer-side translation.
 
 #![deny(missing_debug_implementations)]
 
-use core::fmt;
+pub mod animation;
+pub mod click;
+pub mod clipboard;
+pub mod composition;
+pub mod converter;
+pub mod custom;
+pub mod dom_event;
+pub mod drag;
+pub mod focus;
+pub mod form;
+pub mod input;
+pub mod keyboard;
+pub mod kind;
+pub mod listener;
+pub mod media;
+pub mod meta;
+pub mod modifiers;
+pub mod mounted;
+pub mod mouse;
+pub mod pointer;
+pub mod resource;
+pub mod scroll;
+pub mod selection;
+pub mod toggle;
+pub mod touch;
+pub mod transition;
+pub mod wheel;
+pub mod window;
 
-use bitflags::bitflags;
+// ── Flat re-exports — keep existing call-sites working without renaming. ──
 
-/// A unified event delivered from a renderer into the core.
-#[derive(Clone, Debug, PartialEq)]
-#[non_exhaustive]
-pub enum DomEvent<Id> {
-    Pointer(PointerEvent<Id>),
-    Click(ClickEvent<Id>),
-    Keyboard(KeyboardEvent<Id>),
-    Input(InputEvent<Id>),
-    Focus(FocusEvent<Id>),
-    Scroll(ScrollEvent<Id>),
-}
-
-impl<Id: Copy> DomEvent<Id> {
-    pub fn target(&self) -> Id {
-        match self {
-            DomEvent::Pointer(e) => e.target,
-            DomEvent::Click(e) => e.target,
-            DomEvent::Keyboard(e) => e.target,
-            DomEvent::Input(e) => e.target,
-            DomEvent::Focus(e) => e.target,
-            DomEvent::Scroll(e) => e.target,
-        }
-    }
-
-    pub fn kind(&self) -> EventKind {
-        match self {
-            DomEvent::Pointer(e) => match e.kind {
-                PointerKind::Down => EventKind::PointerDown,
-                PointerKind::Up => EventKind::PointerUp,
-                PointerKind::Move => EventKind::PointerMove,
-                PointerKind::Enter => EventKind::PointerEnter,
-                PointerKind::Leave => EventKind::PointerLeave,
-            },
-            DomEvent::Click(_) => EventKind::Click,
-            DomEvent::Keyboard(e) => match e.kind {
-                KeyKind::Down => EventKind::KeyDown,
-                KeyKind::Up => EventKind::KeyUp,
-            },
-            DomEvent::Input(_) => EventKind::Input,
-            DomEvent::Focus(e) => match e.kind {
-                FocusKind::Focus => EventKind::Focus,
-                FocusKind::Blur => EventKind::Blur,
-            },
-            DomEvent::Scroll(_) => EventKind::Scroll,
-        }
-    }
-}
-
-#[derive(Clone, Debug, PartialEq)]
-pub struct PointerEvent<Id> {
-    pub kind: PointerKind,
-    pub target: Id,
-    pub pos: (f32, f32),
-    pub button: MouseButton,
-    pub modifiers: Modifiers,
-}
-
-#[derive(Clone, Debug, PartialEq)]
-pub struct ClickEvent<Id> {
-    pub target: Id,
-    pub button: MouseButton,
-    pub modifiers: Modifiers,
-}
-
-#[derive(Clone, Debug, PartialEq)]
-pub struct KeyboardEvent<Id> {
-    pub kind: KeyKind,
-    pub target: Id,
-    pub key: Key,
-    pub modifiers: Modifiers,
-}
-
-#[derive(Clone, Debug, PartialEq)]
-pub struct InputEvent<Id> {
-    pub target: Id,
-    pub value: String,
-}
-
-#[derive(Clone, Debug, PartialEq)]
-pub struct FocusEvent<Id> {
-    pub kind: FocusKind,
-    pub target: Id,
-}
-
-#[derive(Clone, Debug, PartialEq)]
-pub struct ScrollEvent<Id> {
-    pub target: Id,
-    pub delta: (f32, f32),
-}
-
-#[derive(Copy, Clone, Eq, PartialEq, Debug)]
-#[non_exhaustive]
-pub enum PointerKind {
-    Down,
-    Up,
-    Move,
-    Enter,
-    Leave,
-}
-
-#[derive(Copy, Clone, Eq, PartialEq, Debug)]
-#[non_exhaustive]
-pub enum KeyKind {
-    Down,
-    Up,
-}
-
-#[derive(Copy, Clone, Eq, PartialEq, Debug)]
-#[non_exhaustive]
-pub enum FocusKind {
-    Focus,
-    Blur,
-}
-
-#[derive(Copy, Clone, Eq, PartialEq, Debug)]
-#[non_exhaustive]
-pub enum MouseButton {
-    Left,
-    Right,
-    Middle,
-    Other(u8),
-}
-
-bitflags! {
-    /// Keyboard modifier state during an event.
-    #[derive(Copy, Clone, Eq, PartialEq, Debug, Default)]
-    pub struct Modifiers: u8 {
-        const SHIFT = 1 << 0;
-        const CTRL  = 1 << 1;
-        const ALT   = 1 << 2;
-        const META  = 1 << 3;
-    }
-}
-
-/// Logical key — platform-independent representation.
-#[derive(Clone, Eq, PartialEq, Debug)]
-#[non_exhaustive]
-pub enum Key {
-    Char(char),
-    Enter,
-    Tab,
-    Backspace,
-    Delete,
-    Escape,
-    Space,
-    ArrowUp,
-    ArrowDown,
-    ArrowLeft,
-    ArrowRight,
-    Home,
-    End,
-    PageUp,
-    PageDown,
-    Function(u8),
-    Unknown(String),
-}
-
-/// Discriminant of [`DomEvent`] kinds — used to attach/detach listeners on
-/// host nodes.
-#[derive(Copy, Clone, Eq, PartialEq, Hash, Debug)]
-#[non_exhaustive]
-pub enum EventKind {
-    PointerDown,
-    PointerUp,
-    PointerMove,
-    PointerEnter,
-    PointerLeave,
-    Click,
-    KeyDown,
-    KeyUp,
-    Input,
-    Focus,
-    Blur,
-    Scroll,
-}
-
-impl fmt::Display for EventKind {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let s = match self {
-            EventKind::PointerDown => "pointerdown",
-            EventKind::PointerUp => "pointerup",
-            EventKind::PointerMove => "pointermove",
-            EventKind::PointerEnter => "pointerenter",
-            EventKind::PointerLeave => "pointerleave",
-            EventKind::Click => "click",
-            EventKind::KeyDown => "keydown",
-            EventKind::KeyUp => "keyup",
-            EventKind::Input => "input",
-            EventKind::Focus => "focus",
-            EventKind::Blur => "blur",
-            EventKind::Scroll => "scroll",
-        };
-        f.write_str(s)
-    }
-}
+pub use animation::{AnimationEvent, AnimationKind};
+pub use click::{ClickEvent, ClickPhase};
+pub use clipboard::{ClipboardEvent, ClipboardKind};
+pub use composition::{CompositionEvent, CompositionKind};
+pub use converter::EventConverter;
+pub use custom::{CustomEvent, ErasedValue};
+pub use dom_event::DomEvent;
+pub use drag::{DataTransfer, DragEvent, DragKind, DropEffect, EffectAllowed, FileHandle};
+pub use focus::{FocusEvent, FocusKind};
+pub use form::{FormDataMap, FormDataValue, FormEvent, FormKind};
+pub use input::{BeforeInputEvent, ChangeEvent, InputEvent, InputType};
+pub use keyboard::{Key, KeyCode, KeyKind, KeyLocation, KeyboardEvent};
+pub use kind::EventKind;
+pub use listener::ListenerOptions;
+pub use media::{MediaEvent, MediaKind};
+pub use meta::EventMeta;
+pub use modifiers::{ButtonsBitmap, Modifiers};
+pub use mounted::MountedEvent;
+pub use mouse::{MouseButton, MouseEvent, MouseKind};
+pub use pointer::{PointerEvent, PointerKind, PointerType};
+pub use resource::{ResourceEvent, ResourceKind};
+pub use scroll::ScrollEvent;
+pub use selection::{SelectionEvent, SelectionKind};
+pub use toggle::{ToggleEvent, ToggleKind};
+pub use touch::{Touch, TouchEvent, TouchKind};
+pub use transition::{TransitionEvent, TransitionKind};
+pub use wheel::{DeltaMode, WheelEvent};
+pub use window::{WindowEvent, WindowKind};

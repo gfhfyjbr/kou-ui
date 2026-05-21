@@ -38,9 +38,7 @@ pub(super) fn can_use_keyed(children: &[Element]) -> bool {
 fn addressable_key_present(element: &Element) -> bool {
     match element {
         Element::Host(host) => host.key.is_some(),
-        Element::Text(_) | Element::Component(_) | Element::Fragment(_) | Element::Context(_) => {
-            false
-        }
+        _ => false,
     }
 }
 

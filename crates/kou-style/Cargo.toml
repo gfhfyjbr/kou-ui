@@ -8,3 +8,5 @@ publish.workspace = true
 description = "Typed style subset (Box/Flex/Color/Text/...) for kou."
 
 [dependencies]
+bitflags   = { workspace = true }
+rustc-hash = { workspace = true }

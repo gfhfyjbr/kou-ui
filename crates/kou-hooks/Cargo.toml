@@ -5,7 +5,9 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 publish.workspace = true
-description = "Hooks for kou: use_state, use_effect, use_memo, use_ref, use_context."
+description = "Hooks for kou: use_state, use_effect, use_memo, use_ref, use_context, plus DOM-flavored hooks."
 
 [dependencies]
-kou-core = { workspace = true }
+kou-core     = { workspace = true }
+kou-events   = { workspace = true }
+kou-renderer = { workspace = true }

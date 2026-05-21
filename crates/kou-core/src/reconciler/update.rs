@@ -57,20 +57,50 @@ where
             Element::Component(boxed) => self.update_component_fiber(old_id, *boxed),
             Element::Fragment(children) => self.update_fragment_fiber(old_id, children),
             Element::Context(boxed) => self.update_context_fiber(old_id, *boxed),
+            // Comments behave like text nodes with a marker prefix at the
+            // host level — re-use the text update path.
+            Element::Comment(text) => self.update_text_fiber(old_id, format!("<!--{text}-->")),
+            Element::Conditional { .. } => {
+                unimplemented!("Element::Conditional is not yet supported by the reconciler")
+            }
+            Element::Suspense { .. } => {
+                unimplemented!("Element::Suspense is not yet supported by the reconciler")
+            }
+            Element::ErrorBoundary { .. } => {
+                unimplemented!("Element::ErrorBoundary is not yet supported by the reconciler")
+            }
+            Element::Portal { .. } => {
+                unimplemented!("Element::Portal is not yet supported by the reconciler")
+            }
         }
     }
 
     fn update_host_fiber(&mut self, old_id: FiberId, element: HostElement) -> FiberId {
         let HostElement {
             tag: _,
+            namespace: _,
             style,
             attrs,
             listeners,
             children,
             key,
+            node_ref,
+            inner_html,
+            // `style_overrides` is set only on mount today — the reconciler
+            // hasn't grown a per-property style diff yet. Phase 2+.
+            style_overrides: _,
         } = element;
         let listener_kinds = listeners.iter().map(|listener| listener.kind).collect();
-        self.update_host(old_id, style, attrs, listeners, listener_kinds, key);
+        self.update_host(
+            old_id,
+            style,
+            attrs,
+            listeners,
+            listener_kinds,
+            key,
+            node_ref,
+            inner_html,
+        );
         self.reconcile_children(old_id, children);
         old_id
     }
@@ -150,6 +180,9 @@ where
         match (old, new) {
             (FiberKind::Host { tag: stored, .. }, Element::Host(host)) => *stored == host.tag,
             (FiberKind::Text { .. }, Element::Text(_)) => true,
+            // Comments materialise as text nodes at the host level — they
+            // can update in place against an existing `Text` fiber.
+            (FiberKind::Text { .. }, Element::Comment(_)) => true,
             (FiberKind::Component { type_id: stored, .. }, Element::Component(component)) => {
                 *stored == component.type_id
             }
@@ -168,6 +201,15 @@ where
         }
         if let Some(host) = self.arena[id].host_id {
             self.push_mutation(Mutation::RemoveNode { id: host });
+        }
+        // Fire `on_unmount` callbacks before the fiber is dropped — the
+        // listeners may want to look up the `host_id` one last time.
+        if let FiberKind::Host {
+            node_ref: Some(node_ref),
+            ..
+        } = &self.arena[id].kind
+        {
+            node_ref.clear_host_id();
         }
         match &self.arena[id].kind {
             FiberKind::Component { scope, .. } => {

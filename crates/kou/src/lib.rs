@@ -7,8 +7,17 @@
 #![deny(missing_debug_implementations)]
 
 pub use kou_core::{
+    // Original surface — preserved verbatim.
     Element, ElementBuilder, EventHandler, IntoElement, NoOpRenderer, Reconciler, RuntimeHandle,
     button, component, div, input, provide, span, text,
+    // Phase 1.5 additions.
+    AriaAttributes, AriaCurrent, AriaHasPopup, AriaInvalid, AriaLive, AriaOrientation, AriaSort,
+    AriaTristate, ErrorInfo, HostElement, NodeRef, PortalTarget, Role, ValidityState,
+    comment, custom, fragment, portal,
+    // Common new tag helpers.
+    a, audio, dialog, fieldset, form, h1, h2, h3, h4, h5, h6, header, footer, iframe, img, label,
+    legend, li, main_, nav, ol, option, p, progress, section, select, table, tbody, td, textarea,
+    th, thead, tr, ul, video,
 };
 pub use kou_events as events;
 pub use kou_renderer as renderer;
@@ -30,7 +39,17 @@ pub mod prelude {
     pub use crate::events::{DomEvent, EventKind, Key, KeyKind, Modifiers, MouseButton};
     pub use crate::style::{Color, Dimension, Style};
     pub use crate::{
-        Element, ElementBuilder, IntoElement, button, component, div, input, provide, span, text,
+        Element, ElementBuilder, IntoElement, NodeRef,
+        // Original tag helpers.
+        button, component, div, input, provide, span, text,
+        // Phase 1.5 framework helpers.
+        comment, custom, fragment, portal,
+        // ARIA — the trait is the entry point; the rest stays one `use`
+        // away if needed.
+        AriaAttributes, Role,
+        // Common new tag helpers.
+        a, dialog, form, h1, h2, h3, h4, h5, h6, header, footer, img, label, li, main_, nav, ol,
+        option, p, section, select, table, tbody, td, textarea, th, thead, tr, ul,
     };
     pub use kou_hooks::{
         Ref, Setter, State, use_context, use_effect, use_memo, use_ref, use_state,

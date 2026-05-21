@@ -4,7 +4,7 @@
 use std::rc::Rc;
 
 use kou_events::EventKind;
-use kou_renderer::{HostId, Mutation, Renderer};
+use kou_renderer::{HostId, Mutation, PropMode, Renderer};
 use rustc_hash::FxHashSet;
 
 use crate::element::{ComponentElement, ContextElement, Element, HostElement};
@@ -58,6 +58,24 @@ where
             Element::Component(boxed) => self.mount_component(*boxed, parent_fiber, parent_host),
             Element::Fragment(children) => self.mount_fragment(children, parent_fiber, parent_host),
             Element::Context(boxed) => self.mount_context(*boxed, parent_fiber, parent_host),
+            // Comments materialise as text nodes with a marker prefix; the
+            // host doesn't distinguish them yet.
+            Element::Comment(text) => {
+                let value = format!("<!--{text}-->");
+                self.mount_text(value, parent_fiber, parent_host, attach)
+            }
+            Element::Conditional { .. } => {
+                unimplemented!("Element::Conditional is not yet supported by the reconciler")
+            }
+            Element::Suspense { .. } => {
+                unimplemented!("Element::Suspense is not yet supported by the reconciler")
+            }
+            Element::ErrorBoundary { .. } => {
+                unimplemented!("Element::ErrorBoundary is not yet supported by the reconciler")
+            }
+            Element::Portal { .. } => {
+                unimplemented!("Element::Portal is not yet supported by the reconciler")
+            }
         }
     }
 
@@ -70,32 +88,71 @@ where
     ) -> FiberId {
         let HostElement {
             tag,
+            namespace,
             style,
             attrs,
             listeners,
             children,
             key,
+            node_ref,
+            inner_html,
+            style_overrides,
         } = element;
         let host = self.fresh_host_id();
         let listener_kinds: Vec<EventKind> =
             listeners.iter().map(|listener| listener.kind).collect();
+        // Tag-driven namespace (SVG/MathML) takes precedence; the explicit
+        // override only matters when the tag itself doesn't carry one.
+        let ns = tag.namespace().or(namespace);
 
-        self.push_mutation(Mutation::CreateElement { id: host, tag });
+        self.push_mutation(Mutation::CreateElement {
+            id: host,
+            tag,
+            namespace: ns,
+        });
         self.push_mutation(Mutation::SetStyle {
             id: host,
             style: style.clone(),
         });
-        for (name, value) in &attrs {
-            self.push_mutation(Mutation::SetAttribute {
+        for (name, value) in &style_overrides {
+            self.push_mutation(Mutation::SetStyleProperty {
                 id: host,
-                name: name.clone(),
+                name,
                 value: value.clone(),
             });
         }
-        for kind in &listener_kinds {
+        for (name, value, mode) in &attrs {
+            match *mode {
+                PropMode::Property | PropMode::PropertyVolatile => {
+                    self.push_mutation(Mutation::SetProperty {
+                        id: host,
+                        name: *name,
+                        value: value.clone(),
+                    });
+                }
+                _ => {
+                    self.push_mutation(Mutation::SetAttribute {
+                        id: host,
+                        name: *name,
+                        value: value.clone(),
+                    });
+                }
+            }
+        }
+        if let Some(html) = &inner_html {
+            self.push_mutation(Mutation::SetInnerHtml {
+                id: host,
+                html: html.clone(),
+            });
+        }
+        for (kind, options) in listeners
+            .iter()
+            .map(|listener| (listener.kind, listener.options))
+        {
             self.push_mutation(Mutation::AttachListener {
                 id: host,
-                kind: *kind,
+                kind,
+                options,
             });
         }
         if attach == Attach::Append {
@@ -105,6 +162,11 @@ where
             });
         }
 
+        if let Some(ref node_ref) = node_ref {
+            node_ref.set_host_id(host);
+        }
+
+        let _ = style_overrides; // already emitted as mutations above
         let mut fiber = Fiber::new(
             FiberKind::Host {
                 tag,
@@ -112,6 +174,8 @@ where
                 attrs,
                 listener_kinds,
                 listeners,
+                node_ref,
+                inner_html,
             },
             key,
         );

@@ -15,6 +15,7 @@ members = [
     "crates/kou",
     "examples/counter",
     "examples/todo",
+    "examples/form",
 ]
 
 [workspace.package]

@@ -16,13 +16,17 @@ use taffy::{AvailableSpace, Size as TaffySize, TaffyTree};
 
 use kou_core::{Element, Reconciler, component, kou_renderer};
 use kou_events::{
-    ClickEvent, DomEvent, EventKind, FocusEvent, FocusKind, Key, KeyKind, KeyboardEvent, Modifiers,
-    MouseButton, PointerEvent, PointerKind,
+    ClickEvent, DomEvent, EventKind, FocusEvent, FocusKind, InputEvent, Key, KeyKind,
+    KeyboardEvent, Modifiers, MouseButton, PointerEvent, PointerKind,
 };
 use kou_renderer::{
-    AttrName, AttrValue, ElementTag, EventSink, HostId, Mutation, ROOT_ID, Renderer,
+    AttrName, AttrValue, ElementTag, EventSink, HostId, Mutation, Platform, ROOT_ID, Rect,
+    Renderer, ScrollBehavior,
 };
-use kou_style::{Color, Dimension, Style};
+use kou_style::{
+    BorderEdges, BorderRadius, BorderRadiusValue, BorderStyle, BoxSizing, Color, Dimension,
+    OverflowAxis, Style, TextAlign,
+};
 
 /// Errors that may abort `launch`.
 #[derive(Debug, thiserror::Error)]
@@ -56,7 +60,6 @@ impl Default for LaunchOptions {
 
 #[derive(Debug)]
 struct TuiNode {
-    #[allow(dead_code, reason = "kept for z-order / role in later phases")]
     tag: ElementTag,
     style: Style,
     text: Option<String>,
@@ -65,6 +68,10 @@ struct TuiNode {
     taffy: Option<taffy::NodeId>,
     listeners: FxHashSet<EventKind>,
     attrs: FxHashMap<AttrName, AttrValue>,
+    /// Phase-1.5 `SetProperty` payload — kept separately from `attrs`
+    /// so a controlled `<input>`'s live `value` does not stomp the
+    /// declarative attribute.
+    props: FxHashMap<AttrName, AttrValue>,
 }
 
 impl TuiNode {
@@ -78,6 +85,7 @@ impl TuiNode {
             taffy: None,
             listeners: FxHashSet::default(),
             attrs: FxHashMap::default(),
+            props: FxHashMap::default(),
         }
     }
 
@@ -91,8 +99,98 @@ impl TuiNode {
             taffy: None,
             listeners: FxHashSet::default(),
             attrs: FxHashMap::default(),
+            props: FxHashMap::default(),
         }
     }
+
+    fn is_hidden(&self) -> bool {
+        matches!(
+            self.attrs.get(&AttrName::Hidden),
+            Some(AttrValue::Bool(true))
+        ) || self.style.visibility == kou_style::Visibility::Hidden
+    }
+
+    fn is_disabled(&self) -> bool {
+        matches!(
+            self.attrs.get(&AttrName::Disabled),
+            Some(AttrValue::Bool(true))
+        )
+    }
+
+    fn tab_index(&self) -> Option<i32> {
+        match self.attrs.get(&AttrName::TabIndex) {
+            Some(AttrValue::Int(i)) => Some(*i as i32),
+            _ => None,
+        }
+    }
+
+    /// Live `value` for a controlled input — `SetProperty` payload wins
+    /// over the declarative `value` attribute.
+    fn input_value(&self) -> Option<&str> {
+        match self
+            .props
+            .get(&AttrName::Value)
+            .or_else(|| self.attrs.get(&AttrName::Value))
+        {
+            Some(AttrValue::Str(s)) => Some(s.as_ref()),
+            _ => None,
+        }
+    }
+
+    fn input_placeholder(&self) -> Option<&str> {
+        match self.attrs.get(&AttrName::Placeholder) {
+            Some(AttrValue::Str(s)) => Some(s.as_ref()),
+            _ => None,
+        }
+    }
+
+    fn input_type(&self) -> Option<&str> {
+        match self.attrs.get(&AttrName::Type) {
+            Some(AttrValue::Str(s)) => Some(s.as_ref()),
+            _ => None,
+        }
+    }
+
+    fn input_checked(&self) -> bool {
+        matches!(
+            self.props
+                .get(&AttrName::Checked)
+                .or_else(|| self.attrs.get(&AttrName::Checked)),
+            Some(AttrValue::Bool(true))
+        )
+    }
+}
+
+/// True when the input is one of the editable text-like types (i.e.
+/// the user can type characters into it). Checkbox / radio / file /
+/// range etc. are interactive but they don't accept keystrokes for
+/// editing — only mouse / arrows.
+fn is_text_like_input(node: &TuiNode) -> bool {
+    match node.tag {
+        ElementTag::TextArea => true,
+        ElementTag::Input => {
+            let kind = node.input_type().unwrap_or("text");
+            matches!(
+                kind,
+                "text" | "email" | "url" | "tel" | "search" | "password" | "number"
+            )
+        }
+        _ => false,
+    }
+}
+
+/// HTML elements the TUI treats as keyboard-focusable by default.
+fn is_interactive_tag(tag: ElementTag) -> bool {
+    matches!(
+        tag,
+        ElementTag::Button
+            | ElementTag::Input
+            | ElementTag::A
+            | ElementTag::Select
+            | ElementTag::TextArea
+            | ElementTag::Details
+            | ElementTag::Summary
+    )
 }
 
 pub struct TuiRenderer {
@@ -121,6 +219,11 @@ pub struct TuiRenderer {
     /// offset against taffy's `content_size`.
     auto_scroll: FxHashMap<HostId, (f32, f32)>,
 
+    /// Cached tab-order chain. Rebuilt lazily from the host tree
+    /// whenever `focus_chain_dirty` flips on after a mutation.
+    focusable: Vec<HostId>,
+    focus_chain_dirty: bool,
+
     options: LaunchOptions,
     stdout: Stdout,
 }
@@ -146,6 +249,14 @@ impl TuiRenderer {
         if options.enable_mouse {
             execute!(stdout, cev::EnableMouseCapture)?;
         }
+        // Opt in to kitty's keyboard protocol on terminals that
+        // support it so we can see *key-up* events too. Older
+        // terminals (xterm < 374) just ignore the sequence — the
+        // `let _ =` makes that explicit.
+        let _ = execute!(
+            stdout,
+            cev::PushKeyboardEnhancementFlags(cev::KeyboardEnhancementFlags::REPORT_EVENT_TYPES)
+        );
 
         Ok(Self {
             nodes: FxHashMap::default(),
@@ -162,12 +273,15 @@ impl TuiRenderer {
             last_frame: None,
             needs_full_repaint: true,
             auto_scroll: FxHashMap::default(),
+            focusable: Vec::new(),
+            focus_chain_dirty: true,
             options,
             stdout,
         })
     }
 
     pub fn shutdown(&mut self) -> Result<(), LaunchError> {
+        let _ = execute!(self.stdout, cev::PopKeyboardEnhancementFlags);
         if self.options.enable_mouse {
             let _ = execute!(self.stdout, cev::DisableMouseCapture);
         }
@@ -194,7 +308,9 @@ impl TuiRenderer {
             .justify_content(kou_style::JustifyContent::Center)
             .align_items(kou_style::AlignItems::Center);
 
-        let tnode = self.taffy.new_leaf(kou_layout::to_taffy(&root_style))?;
+        let tnode = self
+            .taffy
+            .new_leaf(taffy_style_for(&root_style, ElementTag::Div))?;
         let mut node = TuiNode::new_element(ElementTag::Div);
         node.style = root_style;
         node.taffy = Some(tnode);
@@ -230,7 +346,7 @@ impl TuiRenderer {
 
         let (cols, rows) = terminal::size().unwrap_or((80, 24));
         let mut frame = TermBuffer::new(cols as usize, rows as usize);
-        self.draw_node(self.root, 0.0, 0.0, &mut frame);
+        self.draw_node(self.root, 0.0, 0.0, &mut frame, 1.0);
 
         let needs_clear = self.needs_full_repaint
             || self
@@ -271,8 +387,9 @@ impl TuiRenderer {
             let font_size = self.inherited_font_size(id).unwrap_or(1.0);
             let bold = self.inherited_bold(id);
             let (w, h) = text_extent(text_chars, font_size, bold);
+            let tag = self.nodes[&id].tag;
             let style = self.nodes[&id].style.clone();
-            let mut taffy_style = kou_layout::to_taffy(&style);
+            let mut taffy_style = taffy_style_for(&style, tag);
             taffy_style.size.width = taffy::Dimension::length(w);
             taffy_style.size.height = taffy::Dimension::length(h);
             // Text glyphs are atomic — they must not be flex-shrunk down
@@ -286,12 +403,19 @@ impl TuiRenderer {
     }
 
     /// Walk up the parent chain looking for the nearest `font_size`.
+    ///
+    /// The cascaded `Dimension` is flattened to logical pixels — only
+    /// `Length(_) / Px(_)` carry through, everything else (percent,
+    /// calc, viewport units) needs a resolver context the TUI doesn't
+    /// have yet and is treated as "not set".
     fn inherited_font_size(&self, id: HostId) -> Option<f32> {
         let mut cur = Some(id);
         while let Some(nid) = cur {
             let node = self.nodes.get(&nid)?;
-            if let Some(fs) = node.style.font_size {
-                return Some(fs);
+            if let Some(fs) = &node.style.font_size {
+                if let Some(px) = dimension_to_px(fs) {
+                    return Some(px);
+                }
             }
             cur = node.parent;
         }
@@ -311,6 +435,23 @@ impl TuiRenderer {
         None
     }
 
+    /// Walk up the parent chain looking for the nearest opaque
+    /// background. Used by Textual-style borders whose glyphs are
+    /// supposed to feel "outside" the widget — their cells inherit
+    /// the colour of whatever drew underneath them. The walk skips
+    /// the node itself; only ancestors qualify.
+    fn inherited_background(&self, id: HostId) -> Option<Color> {
+        let mut cur = self.nodes.get(&id).and_then(|n| n.parent);
+        while let Some(nid) = cur {
+            let node = self.nodes.get(&nid)?;
+            if let Some(c) = node.style.background.or(node.style.background_color) {
+                return Some(c);
+            }
+            cur = node.parent;
+        }
+        None
+    }
+
     /// Whether the nearest non-default `font_weight` up the parent
     /// chain asks for a heavy / bold glyph. The bitmap renderer fakes
     /// boldness by drawing each lit pixel twice with a one-pixel
@@ -323,18 +464,34 @@ impl TuiRenderer {
             };
             match node.style.font_weight {
                 kou_style::FontWeight::Normal => (),
-                kou_style::FontWeight::Thin | kou_style::FontWeight::Light => return false,
-                kou_style::FontWeight::Bold | kou_style::FontWeight::Black => return true,
+                kou_style::FontWeight::Thin
+                | kou_style::FontWeight::ExtraLight
+                | kou_style::FontWeight::Light
+                | kou_style::FontWeight::Lighter => return false,
+                kou_style::FontWeight::Medium
+                | kou_style::FontWeight::SemiBold
+                | kou_style::FontWeight::Bold
+                | kou_style::FontWeight::ExtraBold
+                | kou_style::FontWeight::Black
+                | kou_style::FontWeight::ExtraBlack
+                | kou_style::FontWeight::Bolder => return true,
+                kou_style::FontWeight::Weight(w) => return w >= 600,
+                _ => return false,
             }
             cur = node.parent;
         }
         false
     }
 
-    fn draw_node(&self, id: HostId, ox: f32, oy: f32, buf: &mut TermBuffer) {
+    fn draw_node(&self, id: HostId, ox: f32, oy: f32, buf: &mut TermBuffer, opacity: f32) {
         let Some(node) = self.nodes.get(&id) else {
             return;
         };
+        // `hidden` attribute / `visibility: hidden` — skip self *and*
+        // descendants. Comments and placeholders take the same path.
+        if node.is_hidden() || matches!(node.tag, ElementTag::Comment) {
+            return;
+        }
         let Some(taffy_id) = node.taffy else { return };
         let layout = match self.taffy.layout(taffy_id) {
             Ok(l) => l,
@@ -345,22 +502,113 @@ impl TuiRenderer {
         let w = layout.size.width;
         let h = layout.size.height;
 
-        // background fill
-        if let Some(bg) = node.style.background {
+        let effective_opacity = (opacity
+            * node.style.opacity.unwrap_or(1.0)
+            * if node.is_disabled() { 0.5 } else { 1.0 })
+        .clamp(0.0, 1.0);
+
+        // ── background fill ──────────────────────────────────────
+        //
+        // Fills the entire outer rect, *including* the border cells —
+        // the border glyph (drawn next) overlays it. This is the same
+        // visual model browsers use: `background-clip: border-box` is
+        // the CSS default, so the colour fills out to the rim, and the
+        // border draws on top of that fill.
+        let bg_color = node
+            .style
+            .background
+            .or(node.style.background_color)
+            .map(|c| scale_alpha(c, effective_opacity));
+        if let Some(bg) = bg_color {
             buf.fill_rect(x as i32, y as i32, w as i32, h as i32, bg);
         }
 
-        // text
+        // ── focus tint ───────────────────────────────────────────
+        //
+        // Textual layers a `background-tint: $foreground 5%` over the
+        // surface when an input is focused. We mirror that here with a
+        // translucent overlay: ~10% white feels right on every theme
+        // and lets the underlying `FIELD_BG` still drive the perceived
+        // colour. Buttons / anchors with no own background get a
+        // bigger tint so the focus ring shows up.
+        let focused_self = self.focused == Some(id);
+        if focused_self {
+            let tint = if bg_color.is_some()
+                && matches!(node.tag, ElementTag::Input | ElementTag::TextArea)
+            {
+                Some(Color::rgba(255, 255, 255, 18))
+            } else if bg_color.is_none() && matches!(node.tag, ElementTag::Button | ElementTag::A) {
+                Some(Color::rgba(60, 80, 120, 180))
+            } else {
+                None
+            };
+            if let Some(t) = tint {
+                buf.tint_rect(
+                    x as i32,
+                    y as i32,
+                    w as i32,
+                    h as i32,
+                    scale_alpha(t, effective_opacity),
+                );
+            }
+        }
+
+        // ── border ──────────────────────────────────────────────
+        //
+        // Textual gives every `Input` / `TextArea` a `border: tall
+        // $border-blurred` by default and swaps the colour to `$border`
+        // when the widget is focused. We mirror that here: the input
+        // always gets a border, focused or not.
+        let has_border = border_has_visible_edge(&node.style.border)
+            || matches!(node.tag, ElementTag::Input | ElementTag::TextArea);
+        if has_border {
+            // Resolve the closest ancestor's background so border
+            // styles like `Inner` / `Block` / `Panel` can blend their
+            // glyphs into the parent.
+            let parent_bg = self.inherited_background(id);
+            self.draw_border(
+                buf,
+                x,
+                y,
+                w,
+                h,
+                &node.style.border,
+                &node.style.border_radius,
+                focused_self,
+                node.tag,
+                parent_bg,
+                effective_opacity,
+            );
+        }
+
+        // ── text (only for actual text nodes) ────────────────────
         if let Some(text) = &node.text {
-            let fg = self.inherited_color(id).unwrap_or(Color::WHITE);
-            let bg = node.style.background;
+            let fg = scale_alpha(
+                self.inherited_color(id).unwrap_or(Color::WHITE),
+                effective_opacity,
+            );
+            let bg = bg_color;
             let font_size = self.inherited_font_size(id);
+            // text-align comes from the parent's style; fall back to
+            // the cascaded value if the parent went missing.
+            let align = node
+                .parent
+                .and_then(|p| self.nodes.get(&p))
+                .map(|p| p.style.text_align)
+                .unwrap_or(TextAlign::Start);
             match glyph_scale(font_size) {
-                None => buf.draw_text(x as i32, y as i32, text, fg, bg),
+                None => {
+                    let text_width = text.chars().count() as f32;
+                    let dx = text_align_offset(align, w, text_width);
+                    buf.draw_text((x + dx) as i32, y as i32, text, fg, bg);
+                }
                 Some(scale) => {
                     let bold = self.inherited_bold(id);
+                    let chars = text.chars().count();
+                    let (tw, _th) = text_extent(chars, font_size.unwrap_or(1.0), bold);
+                    let dx = text_align_offset(align, w, tw);
                     buf.draw_text_bitmap(
-                        x as i32,
+                        (x + dx) as i32,
                         y as i32,
                         text,
                         BitmapTextRun {
@@ -374,10 +622,55 @@ impl TuiRenderer {
             }
         }
 
-        let clips_children = matches!(
-            node.style.overflow,
-            kou_style::Overflow::Hidden | kou_style::Overflow::Scroll
-        );
+        // ── tag-specific decor that paints *over* the background ──
+        match node.tag {
+            ElementTag::Hr => {
+                let color = scale_alpha(
+                    node.style
+                        .border_color
+                        .or(self.inherited_color(id))
+                        .unwrap_or(Color::WHITE),
+                    effective_opacity,
+                );
+                let row = (y + h / 2.0) as i32;
+                for dx in 0..(w as i32) {
+                    if let Some(cell) = buf.cell_mut(x as i32 + dx, row) {
+                        cell.ch = '─';
+                        cell.fg = color;
+                    }
+                }
+            }
+            ElementTag::Input => self.draw_input_decor(node, x, y, w, h, buf, effective_opacity),
+            ElementTag::A => {
+                // Underline links by smearing a `─` along the bottom
+                // row of the text. Crossterm's `Attribute::Underlined`
+                // is per-cell and we're already past the text run, so
+                // we approximate with a bottom border-style line.
+                let color = scale_alpha(
+                    self.inherited_color(id)
+                        .unwrap_or(Color::rgb(120, 170, 255)),
+                    effective_opacity,
+                );
+                let row = (y + h.max(1.0) - 1.0) as i32;
+                for dx in 0..(w as i32) {
+                    if let Some(cell) = buf.cell_mut(x as i32 + dx, row) {
+                        cell.fg = color;
+                        // `\u{0332}` would be combining underline but
+                        // most terminals can't combine glyphs; the
+                        // box-drawing `─` is the most reliable.
+                        if cell.ch == ' ' {
+                            cell.ch = '─';
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+
+        // ── clip subtree if `overflow != Visible` on either axis ──
+        let clips_children = node.style.overflow != kou_style::Overflow::Visible
+            || node.style.overflow_x != OverflowAxis::Visible
+            || node.style.overflow_y != OverflowAxis::Visible;
         if clips_children {
             buf.push_clip(ClipRect {
                 x: x as i32,
@@ -388,17 +681,437 @@ impl TuiRenderer {
         }
         // Scroll is a paint-time translation: children are positioned by
         // taffy as if the box was unbounded, then drawn through a window
-        // shifted by `scroll_{x,y}`. `overflow: Scroll` lets the
-        // renderer manage the offset itself (see `auto_scroll`);
-        // `overflow: Hidden` only honours the style-level field.
+        // shifted by `scroll_{x,y}`.
         let (sx, sy) = self.effective_scroll(id, node);
         let child_ox = x - sx;
         let child_oy = y - sy;
-        for &c in &node.children {
-            self.draw_node(c, child_ox, child_oy, buf);
+
+        // Sort children by z-index ascending so higher layers paint
+        // on top. Stable sort keeps DOM order for ties.
+        let mut sorted: Vec<HostId> = node.children.clone();
+        sorted.sort_by_key(|c| {
+            self.nodes
+                .get(c)
+                .map(|n| n.style.z_index.unwrap_or(0))
+                .unwrap_or(0)
+        });
+        for c in sorted {
+            self.draw_node(c, child_ox, child_oy, buf, effective_opacity);
         }
         if clips_children {
             buf.pop_clip();
+        }
+    }
+
+    /// Paint an `<input>`'s placeholder / value / checkbox decor.
+    ///
+    /// Text inputs follow real-input UX: content is **left-aligned**
+    /// and **vertically centred** inside the padding box. The caret
+    /// rides along with the value when the input is focused.
+    fn draw_input_decor(
+        &self,
+        node: &TuiNode,
+        x: f32,
+        y: f32,
+        w: f32,
+        h: f32,
+        buf: &mut TermBuffer,
+        opacity: f32,
+    ) {
+        // Resolve the padding box. Edges that aren't a plain
+        // `Length/Px` collapse to 0 (the TUI can't resolve em/vw without
+        // a cascade pass) — same fallback as `dim_to_lp` in kou-layout.
+        let pl = dimension_to_px(&node.style.padding.left).unwrap_or(0.0);
+        let pr = dimension_to_px(&node.style.padding.right).unwrap_or(0.0);
+        let pt = dimension_to_px(&node.style.padding.top).unwrap_or(0.0);
+        let pb = dimension_to_px(&node.style.padding.bottom).unwrap_or(0.0);
+
+        let inner_x = x + pl;
+        let inner_y = y + pt;
+        let inner_w = (w - pl - pr).max(0.0);
+        let inner_h = (h - pt - pb).max(0.0);
+
+        // Vertical centre of the content box. `round()` lands on the
+        // lower of two centre rows when the inner height is even — for
+        // a 3-row text input that's "the middle row", which is what
+        // users perceive as middle in a monospace grid.
+        let text_y = (inner_y + (inner_h.max(1.0) - 1.0) / 2.0).round();
+
+        let kind = node.input_type().unwrap_or("text");
+        match kind {
+            "checkbox" => {
+                let glyph = if node.input_checked() { "[x]" } else { "[ ]" };
+                let fg = scale_alpha(node.style.color.unwrap_or(Color::WHITE), opacity);
+                buf.draw_text(inner_x as i32, text_y as i32, glyph, fg, None);
+            }
+            "radio" => {
+                let glyph = if node.input_checked() { "(•)" } else { "( )" };
+                let fg = scale_alpha(node.style.color.unwrap_or(Color::WHITE), opacity);
+                buf.draw_text(inner_x as i32, text_y as i32, glyph, fg, None);
+            }
+            _ => {
+                // Password inputs mask every character with `•`, but the
+                // *cursor* still rides past the actual length of `value`
+                // so the user can edit normally.
+                let raw_value = node.input_value().unwrap_or("");
+                let is_password = matches!(kind, "password");
+                let display_value = if is_password {
+                    "•".repeat(raw_value.chars().count())
+                } else {
+                    raw_value.to_string()
+                };
+                let (text, dimmed) = if display_value.is_empty() {
+                    (node.input_placeholder().unwrap_or("").to_string(), true)
+                } else {
+                    (display_value, false)
+                };
+                let widget_bg = node
+                    .style
+                    .background
+                    .or(node.style.background_color)
+                    .unwrap_or(Color::TRANSPARENT);
+                if !text.is_empty() {
+                    let mut fg = node.style.color.unwrap_or(Color::WHITE);
+                    if dimmed {
+                        // Textual's `$text-disabled` works out to a ~50%
+                        // mix of the foreground over the surface; using
+                        // an alpha pass gives the same perceived dim
+                        // without picking colours by hand.
+                        fg = scale_alpha(fg, 0.5);
+                    }
+                    let fg = scale_alpha(fg, opacity);
+                    buf.draw_text(inner_x as i32, text_y as i32, &text, fg, None);
+                }
+                // Block cursor at the insertion point. We borrow
+                // Textual's model: paint a single cell with the cursor's
+                // own background and foreground (which is the value's
+                // foreground inverted against the widget's surface).
+                // Drawing a block instead of `│` matches every modern
+                // terminal text input and survives bold/underline
+                // styling on the row.
+                let focused_here = self.focused == Some(self.id_of(node));
+                if focused_here && !is_password {
+                    let value_chars = raw_value.chars().count();
+                    let caret_col = inner_x as i32 + value_chars as i32;
+                    let limit_x = (inner_x + inner_w) as i32;
+                    if caret_col < limit_x
+                        && let Some(cell) = buf.cell_mut(caret_col, text_y as i32)
+                    {
+                        // The cursor cell shows the character currently
+                        // under it (a space when we're sitting past the
+                        // last char) with inverted style.
+                        let under_char = if dimmed { ' ' } else { cell.ch };
+                        let cursor_bg = scale_alpha(
+                            node.style.caret_color.unwrap_or(Color::rgb(220, 220, 220)),
+                            opacity,
+                        );
+                        // Foreground of the cursor cell is whatever the
+                        // background of the widget is — that's what
+                        // gives a block-cursor its "hole" look.
+                        let cursor_fg = if widget_bg == Color::TRANSPARENT {
+                            scale_alpha(Color::BLACK, opacity)
+                        } else {
+                            scale_alpha(widget_bg, opacity)
+                        };
+                        cell.ch = if under_char == ' ' || dimmed {
+                            ' '
+                        } else {
+                            under_char
+                        };
+                        cell.fg = cursor_fg;
+                        cell.bg = cursor_bg;
+                    }
+                }
+            }
+        }
+    }
+
+    /// Helper: look up a node's id by reference. The `TuiNode` doesn't
+    /// store its own id (kept slim for cache locality), so we scan —
+    /// this is only used for the caret on a focused input.
+    fn id_of(&self, node: &TuiNode) -> HostId {
+        // O(n) scan is fine here: the worst case is a couple thousand
+        // nodes and this only fires for the single focused input.
+        self.nodes
+            .iter()
+            .find(|(_, n)| std::ptr::eq(*n, node))
+            .map(|(id, _)| *id)
+            .unwrap_or(self.root)
+    }
+
+    /// Paint a rectangular border around `(x, y, w, h)`.
+    ///
+    /// Every side carries its own [`BorderStyle`] and [`Color`] — the
+    /// top edge picks its glyphs from `border.top.style` and paints in
+    /// `border.top.color`, the bottom from `border.bottom`, the left /
+    /// right columns from their own sides. Corners belong to the
+    /// top/bottom row (matches Textual: a corner glyph is always drawn
+    /// in the *horizontal* side's style and colour).
+    ///
+    /// `border_radius` is a binary toggle here — any non-zero radius
+    /// swaps the `Solid` corners for rounded `╭╮╰╯`.
+    ///
+    /// `parent_bg` is consulted by border styles whose glyphs feel
+    /// part of the *parent* (Textual's `inner` / `block` / `tall` /
+    /// `panel` families). Pass `None` if the parent is transparent —
+    /// the renderer falls back to the widget background.
+    #[allow(clippy::too_many_arguments)]
+    fn draw_border(
+        &self,
+        buf: &mut TermBuffer,
+        x: f32,
+        y: f32,
+        w: f32,
+        h: f32,
+        border: &BorderEdges,
+        radius: &BorderRadius,
+        focused: bool,
+        tag: ElementTag,
+        parent_bg: Option<Color>,
+        opacity: f32,
+    ) {
+        let visible = |s: BorderStyle| -> bool {
+            !matches!(
+                s,
+                BorderStyle::None | BorderStyle::Hidden | BorderStyle::Blank
+            )
+        };
+
+        let top_v = visible(border.top.style);
+        let right_v = visible(border.right.style);
+        let bottom_v = visible(border.bottom.style);
+        let left_v = visible(border.left.style);
+        let has_styled_border = top_v || right_v || bottom_v || left_v;
+
+        // Textual's user-agent stylesheet gives every `Input` /
+        // `TextArea` a default `border: tall $border-blurred`, retinted
+        // to `$border` on focus. We mirror that policy here: when the
+        // user hasn't declared a border, the widget is *always* framed
+        // with the half-block `tall` glyphs and only the colour swaps
+        // on focus.
+        let is_input_like = matches!(tag, ElementTag::Input | ElementTag::TextArea);
+        let synth_tall = !has_styled_border && is_input_like;
+        if !has_styled_border && !synth_tall {
+            return;
+        }
+
+        let rounded = border_radius_is_set(radius);
+
+        // Resolve per-side style/colour. The synthetic `tall` frame
+        // (`Input`/`TextArea` without user styling) clones one style
+        // and one colour across all four sides.
+        let (top_style, right_style, bottom_style, left_style);
+        let (top_color, right_color, bottom_color, left_color);
+        let (top_visible, right_visible, bottom_visible, left_visible);
+        if synth_tall {
+            let color = if focused {
+                INPUT_BORDER_FOCUSED
+            } else {
+                INPUT_BORDER_BLURRED
+            };
+            top_style = BorderStyle::Tall;
+            right_style = BorderStyle::Tall;
+            bottom_style = BorderStyle::Tall;
+            left_style = BorderStyle::Tall;
+            top_color = color;
+            right_color = color;
+            bottom_color = color;
+            left_color = color;
+            top_visible = true;
+            right_visible = true;
+            bottom_visible = true;
+            left_visible = true;
+        } else {
+            top_style = border.top.style;
+            right_style = border.right.style;
+            bottom_style = border.bottom.style;
+            left_style = border.left.style;
+            top_color = border.top.color;
+            right_color = border.right.color;
+            bottom_color = border.bottom.color;
+            left_color = border.left.color;
+            top_visible = top_v;
+            right_visible = right_v;
+            bottom_visible = bottom_v;
+            left_visible = left_v;
+        }
+
+        // Focus recolour for `<input>` / `<textarea>` — Textual's
+        // `&:focus { border: tall $border; }`. The same accent applies
+        // to every visible side so a multi-coloured frame still reads
+        // as "active" on focus.
+        let resolve_fg = |side_color: Color| -> Color {
+            if synth_tall {
+                scale_alpha(side_color, opacity)
+            } else if focused && is_input_like {
+                scale_alpha(node_focus_accent(&self.nodes, &side_color), opacity)
+            } else {
+                scale_alpha(side_color, opacity)
+            }
+        };
+        let top_fg = resolve_fg(top_color);
+        let right_fg = resolve_fg(right_color);
+        let bottom_fg = resolve_fg(bottom_color);
+        let left_fg = resolve_fg(left_color);
+
+        let (top_glyphs, top_locs) = border_table(top_style, rounded);
+        let (right_glyphs, right_locs) = border_table(right_style, rounded);
+        let (bottom_glyphs, bottom_locs) = border_table(bottom_style, rounded);
+        let (left_glyphs, left_locs) = border_table(left_style, rounded);
+
+        let xi = x as i32;
+        let yi = y as i32;
+        let wi = w as i32;
+        let hi = h as i32;
+        if wi < 1 || hi < 1 {
+            return;
+        }
+
+        // Mirror Textual's four BORDER_LOCATIONS styles (0–3).
+        //
+        // 0 (Inner)      — fg=border, bg=widget   (no reverse)
+        // 1 (Outer)      — fg=border, bg=parent   (no reverse)
+        // 2 (CrossOuter) — fg=parent, bg=border, reverse=true
+        // 3 (CrossInner) — fg=widget, bg=border, reverse=true
+        //
+        // Styles 2/3 emit the *reverse* SGR attribute so the terminal
+        // byte-stream is faithful to Textual's output.
+        let paint = |buf: &mut TermBuffer, cx: i32, cy: i32, glyph: char, loc: BorderBg, fg: Color| {
+            if let Some(cell) = buf.cell_mut(cx, cy) {
+                match loc {
+                    BorderBg::Inner => {
+                        cell.ch = glyph;
+                        cell.fg = fg;
+                        cell.reverse = false;
+                    }
+                    BorderBg::Outer => {
+                        cell.ch = glyph;
+                        cell.fg = fg;
+                        if let Some(bg) = parent_bg {
+                            cell.bg = scale_alpha(bg, opacity);
+                        }
+                        cell.reverse = false;
+                    }
+                    BorderBg::CrossOuter => {
+                        // Textual: Style(color=outer.bg, bgcolor=inner.fg, reverse=True)
+                        // Rich pre-swaps fg/bg before emitting escape codes, so the
+                        // terminal receives fg=border_color, bg=parent_bg, reverse=ON.
+                        // Terminal then swaps again → block part=parent_bg (dark),
+                        // gap=border_color (bright). For ▊ this puts the bright
+                        // stripe on the RIGHT 1/4, making it visually thin.
+                        cell.ch = glyph;
+                        cell.fg = fg;
+                        if let Some(bg) = parent_bg {
+                            cell.bg = scale_alpha(bg, opacity);
+                        }
+                        cell.reverse = true;
+                    }
+                    BorderBg::CrossInner => {
+                        // Textual: Style(color=inner.bg, bgcolor=outer.fg, reverse=True)
+                        // Same Rich pre-swap: terminal gets fg=border_color,
+                        // bg=widget_bg, reverse=ON → block=widget_bg, gap=border_color.
+                        cell.ch = glyph;
+                        cell.fg = fg;
+                        // cell.bg stays as widget_bg (from fill_rect)
+                        cell.reverse = true;
+                    }
+                }
+            }
+        };
+
+        // Single-row strip (`hi == 1`) — fall back to the most relevant
+        // horizontal side (top first, then bottom, then any vertical).
+        if hi <= 1 {
+            let (gl, lo, fg) = if top_visible {
+                (top_glyphs, top_locs, top_fg)
+            } else if bottom_visible {
+                (bottom_glyphs, bottom_locs, bottom_fg)
+            } else if left_visible {
+                (left_glyphs, left_locs, left_fg)
+            } else {
+                (right_glyphs, right_locs, right_fg)
+            };
+            for x_off in 0..wi {
+                let col = if x_off == 0 {
+                    0
+                } else if x_off == wi - 1 {
+                    2
+                } else {
+                    1
+                };
+                paint(buf, xi + x_off, yi, gl[1][col], lo[1][col], fg);
+            }
+            return;
+        }
+
+        // Top row — glyphs and colour come from `border.top`. Corners
+        // are part of this row (Textual model).
+        if top_visible {
+            for x_off in 0..wi {
+                let col = if x_off == 0 {
+                    0
+                } else if x_off == wi - 1 {
+                    2
+                } else {
+                    1
+                };
+                paint(
+                    buf,
+                    xi + x_off,
+                    yi,
+                    top_glyphs[0][col],
+                    top_locs[0][col],
+                    top_fg,
+                );
+            }
+        }
+
+        // Bottom row — glyphs and colour from `border.bottom`.
+        if bottom_visible {
+            let bot_y = yi + hi - 1;
+            for x_off in 0..wi {
+                let col = if x_off == 0 {
+                    0
+                } else if x_off == wi - 1 {
+                    2
+                } else {
+                    1
+                };
+                paint(
+                    buf,
+                    xi + x_off,
+                    bot_y,
+                    bottom_glyphs[2][col],
+                    bottom_locs[2][col],
+                    bottom_fg,
+                );
+            }
+        }
+
+        // Side edges (interior rows). Skip middle column — that's the
+        // widget content area, not a border cell.
+        for y_off in 1..hi - 1 {
+            let cy = yi + y_off;
+            if left_visible {
+                paint(
+                    buf,
+                    xi,
+                    cy,
+                    left_glyphs[1][0],
+                    left_locs[1][0],
+                    left_fg,
+                );
+            }
+            if wi > 1 && right_visible {
+                paint(
+                    buf,
+                    xi + wi - 1,
+                    cy,
+                    right_glyphs[1][2],
+                    right_locs[1][2],
+                    right_fg,
+                );
+            }
         }
     }
 
@@ -416,18 +1129,40 @@ impl TuiRenderer {
     }
 
     fn hit_test(&self, col: u16, row: u16) -> Option<HostId> {
-        self.hit_test_rec(self.root, 0.0, 0.0, col as f32, row as f32)
+        self.hit_test_rec(self.root, 0.0, 0.0, col as f32, row as f32, None)
     }
 
-    fn hit_test_rec(&self, id: HostId, ox: f32, oy: f32, x: f32, y: f32) -> Option<HostId> {
+    fn hit_test_rec(
+        &self,
+        id: HostId,
+        ox: f32,
+        oy: f32,
+        x: f32,
+        y: f32,
+        clip: Option<ClipRectF>,
+    ) -> Option<HostId> {
         let node = self.nodes.get(&id)?;
+        // Hidden / disabled nodes never claim a hit.
+        if node.is_hidden() {
+            return None;
+        }
         let taffy_id = node.taffy?;
         let layout = self.taffy.layout(taffy_id).ok()?;
         let nx = ox + layout.location.x;
         let ny = oy + layout.location.y;
         let nw = layout.size.width;
         let nh = layout.size.height;
-        if x < nx || y < ny || x >= nx + nw || y >= ny + nh {
+        let bounds = ClipRectF {
+            x: nx,
+            y: ny,
+            w: nw,
+            h: nh,
+        };
+        let effective = match clip {
+            Some(c) => c.intersect(bounds),
+            None => bounds,
+        };
+        if !effective.contains(x, y) {
             return None;
         }
         // Mirror the paint-time translation so the row a user clicks on
@@ -436,11 +1171,41 @@ impl TuiRenderer {
         let (sx, sy) = self.effective_scroll(id, node);
         let child_ox = nx - sx;
         let child_oy = ny - sy;
-        // Deepest match wins.
-        for &c in node.children.iter().rev() {
-            if let Some(hit) = self.hit_test_rec(c, child_ox, child_oy, x, y) {
+
+        // A node that clips its overflow (`hidden` / `scroll` / `clip`
+        // on either axis) constrains descendants to its inner box; we
+        // intersect that with the inherited clip so deeply nested
+        // scroll views compose correctly.
+        let clips_children = node.style.overflow != kou_style::Overflow::Visible
+            || node.style.overflow_x != OverflowAxis::Visible
+            || node.style.overflow_y != OverflowAxis::Visible;
+        let child_clip = if clips_children {
+            Some(effective)
+        } else {
+            clip
+        };
+
+        // Highest z-index wins under the pointer — sort children
+        // descending so the foreground card eats the click before any
+        // background siblings get a chance.
+        let mut sorted: Vec<HostId> = node.children.clone();
+        sorted.sort_by_key(|c| {
+            std::cmp::Reverse(
+                self.nodes
+                    .get(c)
+                    .map(|n| n.style.z_index.unwrap_or(0))
+                    .unwrap_or(0),
+            )
+        });
+        for &child in sorted.iter() {
+            if let Some(hit) = self.hit_test_rec(child, child_ox, child_oy, x, y, child_clip) {
                 return Some(hit);
             }
+        }
+        if node.is_disabled() {
+            // Disabled nodes still consume the bounds for clipping but
+            // don't surface themselves as a hit target.
+            return None;
         }
         Some(id)
     }
@@ -454,32 +1219,31 @@ impl TuiRenderer {
             cev::MouseEventKind::Down(btn) => {
                 let button = translate_mouse_button(btn);
                 self.last_press = Some((target, button));
-                self.pending_events.push(DomEvent::Pointer(PointerEvent {
-                    kind: PointerKind::Down,
-                    target,
-                    pos,
-                    button,
-                    modifiers: mods,
-                }));
+                self.pending_events
+                    .push(DomEvent::Pointer(PointerEvent::new_minimal(
+                        PointerKind::Down,
+                        target,
+                        pos,
+                        button,
+                        mods,
+                    )));
             }
             cev::MouseEventKind::Up(btn) => {
                 let button = translate_mouse_button(btn);
-                self.pending_events.push(DomEvent::Pointer(PointerEvent {
-                    kind: PointerKind::Up,
-                    target,
-                    pos,
-                    button,
-                    modifiers: mods,
-                }));
+                self.pending_events
+                    .push(DomEvent::Pointer(PointerEvent::new_minimal(
+                        PointerKind::Up,
+                        target,
+                        pos,
+                        button,
+                        mods,
+                    )));
                 if let Some((press_target, press_btn)) = self.last_press.take()
                     && press_btn == button
                     && press_target == target
                 {
-                    self.pending_events.push(DomEvent::Click(ClickEvent {
-                        target,
-                        button,
-                        modifiers: mods,
-                    }));
+                    self.pending_events
+                        .push(DomEvent::Click(ClickEvent::new(target, button, mods)));
                 }
             }
             cev::MouseEventKind::Drag(_) | cev::MouseEventKind::Moved => {
@@ -487,30 +1251,33 @@ impl TuiRenderer {
                     cev::MouseEventKind::Drag(b) => translate_mouse_button(b),
                     _ => MouseButton::Left,
                 };
-                self.pending_events.push(DomEvent::Pointer(PointerEvent {
-                    kind: PointerKind::Move,
-                    target,
-                    pos,
-                    button,
-                    modifiers: mods,
-                }));
-                if self.hovered != Some(target) {
-                    if let Some(prev) = self.hovered {
-                        self.pending_events.push(DomEvent::Pointer(PointerEvent {
-                            kind: PointerKind::Leave,
-                            target: prev,
-                            pos,
-                            button,
-                            modifiers: mods,
-                        }));
-                    }
-                    self.pending_events.push(DomEvent::Pointer(PointerEvent {
-                        kind: PointerKind::Enter,
+                self.pending_events
+                    .push(DomEvent::Pointer(PointerEvent::new_minimal(
+                        PointerKind::Move,
                         target,
                         pos,
                         button,
-                        modifiers: mods,
-                    }));
+                        mods,
+                    )));
+                if self.hovered != Some(target) {
+                    if let Some(prev) = self.hovered {
+                        self.pending_events
+                            .push(DomEvent::Pointer(PointerEvent::new_minimal(
+                                PointerKind::Leave,
+                                prev,
+                                pos,
+                                button,
+                                mods,
+                            )));
+                    }
+                    self.pending_events
+                        .push(DomEvent::Pointer(PointerEvent::new_minimal(
+                            PointerKind::Enter,
+                            target,
+                            pos,
+                            button,
+                            mods,
+                        )));
                     self.hovered = Some(target);
                 }
             }
@@ -543,10 +1310,10 @@ impl TuiRenderer {
             current = self.nodes.get(&id).and_then(|n| n.parent);
         }
         self.pending_events
-            .push(DomEvent::Scroll(kou_events::ScrollEvent {
+            .push(DomEvent::Scroll(kou_events::ScrollEvent::new_minimal(
                 target,
-                delta: (dx, dy),
-            }));
+                (dx, dy),
+            )));
     }
 
     /// Move `id`'s scroll offset by `(dx, dy)`, clamped against the
@@ -607,20 +1374,191 @@ impl TuiRenderer {
             return;
         }
 
-        if !matches!(
-            ke.kind,
-            cev::KeyEventKind::Press | cev::KeyEventKind::Repeat
-        ) {
-            return;
+        let kou_kind = match ke.kind {
+            cev::KeyEventKind::Press | cev::KeyEventKind::Repeat => KeyKind::Down,
+            cev::KeyEventKind::Release => KeyKind::Up,
+        };
+
+        // Tab / Shift+Tab swap focus *only when* the host tree exposes
+        // at least one focusable node. Otherwise pass the key through so
+        // apps that bind Tab as a regular keystroke (e.g. todo's "+ add")
+        // keep working.
+        if kou_kind == KeyKind::Down && matches!(ke.code, cev::KeyCode::Tab | cev::KeyCode::BackTab)
+        {
+            let shift_held = ke.modifiers.contains(cev::KeyModifiers::SHIFT)
+                || matches!(ke.code, cev::KeyCode::BackTab);
+            self.ensure_focus_chain();
+            if !self.focusable.is_empty() {
+                if shift_held {
+                    self.focus_prev();
+                } else {
+                    self.focus_next();
+                }
+                return;
+            }
         }
+
         let key = translate_key(ke.code);
         let target = self.focused.unwrap_or(self.root);
-        self.pending_events.push(DomEvent::Keyboard(KeyboardEvent {
-            kind: KeyKind::Down,
-            target,
-            key,
-            modifiers: translate_modifiers(ke.modifiers),
-        }));
+
+        // Text editing on the focused text-like input. We synthesise
+        // an `InputEvent` with the *new* value so controlled-input
+        // patterns work the same as on the web (`on_input` reads the
+        // value, `value` flows back as a property). We also write the
+        // attribute locally so the caret moves the same frame — the
+        // declarative `SetProperty` arriving on the next render then
+        // confirms or overrides it.
+        if kou_kind == KeyKind::Down
+            && let Some(focused_id) = self.focused
+            && let Some(node) = self.nodes.get(&focused_id)
+            && matches!(node.tag, ElementTag::Input | ElementTag::TextArea)
+            && is_text_like_input(node)
+            && !ke.modifiers.contains(cev::KeyModifiers::CONTROL)
+            && !ke.modifiers.contains(cev::KeyModifiers::ALT)
+        {
+            let current = node.input_value().unwrap_or("").to_string();
+            let new_value = match (&key, ke.code) {
+                (Key::Char(c), _) if !c.is_control() => Some({
+                    let mut s = current.clone();
+                    s.push(*c);
+                    s
+                }),
+                (_, cev::KeyCode::Backspace) => {
+                    let mut s = current.clone();
+                    s.pop();
+                    Some(s)
+                }
+                _ => None,
+            };
+            if let Some(value) = new_value {
+                // Optimistic local write so the caret advances *this*
+                // frame. The next render's `SetProperty` settles the
+                // canonical state.
+                if let Some(node_mut) = self.nodes.get_mut(&focused_id) {
+                    node_mut
+                        .attrs
+                        .insert(AttrName::Value, AttrValue::Str(value.clone().into()));
+                    node_mut.props.remove(&AttrName::Value);
+                }
+                self.dirty = true;
+                self.pending_events
+                    .push(DomEvent::Input(InputEvent::new_minimal(focused_id, value)));
+                return;
+            }
+        }
+
+        self.pending_events
+            .push(DomEvent::Keyboard(KeyboardEvent::new_minimal(
+                kou_kind,
+                target,
+                key,
+                translate_modifiers(ke.modifiers),
+            )));
+    }
+
+    // ── focus management ──────────────────────────────────────────────
+
+    fn rebuild_focus_chain(&mut self) {
+        let mut positive: Vec<(HostId, i32)> = Vec::new();
+        let mut natural: Vec<HostId> = Vec::new();
+        self.walk_for_focus(self.root, &mut positive, &mut natural);
+        positive.sort_by_key(|(_, idx)| *idx);
+        self.focusable = positive
+            .into_iter()
+            .map(|(id, _)| id)
+            .chain(natural)
+            .collect();
+        self.focus_chain_dirty = false;
+    }
+
+    fn walk_for_focus(
+        &self,
+        id: HostId,
+        positive: &mut Vec<(HostId, i32)>,
+        natural: &mut Vec<HostId>,
+    ) {
+        let Some(node) = self.nodes.get(&id) else {
+            return;
+        };
+        if node.is_hidden() {
+            return;
+        }
+        if !node.is_disabled() {
+            let tab_index = node.tab_index();
+            let interactive = is_interactive_tag(node.tag);
+            match tab_index {
+                Some(idx) if idx > 0 => positive.push((id, idx)),
+                Some(0) => natural.push(id),
+                Some(_) => {} // negative tabindex is focusable by script only
+                None if interactive => natural.push(id),
+                _ => {}
+            }
+        }
+        let children = node.children.clone();
+        for child in children {
+            self.walk_for_focus(child, positive, natural);
+        }
+    }
+
+    fn ensure_focus_chain(&mut self) {
+        if self.focus_chain_dirty {
+            self.rebuild_focus_chain();
+        }
+    }
+
+    fn focus_next(&mut self) -> bool {
+        self.ensure_focus_chain();
+        if self.focusable.is_empty() {
+            return false;
+        }
+        let current = self
+            .focused
+            .and_then(|f| self.focusable.iter().position(|&x| x == f));
+        let next = match current {
+            Some(i) if i + 1 < self.focusable.len() => i + 1,
+            _ => 0,
+        };
+        self.set_focused(Some(self.focusable[next]));
+        true
+    }
+
+    fn focus_prev(&mut self) -> bool {
+        self.ensure_focus_chain();
+        if self.focusable.is_empty() {
+            return false;
+        }
+        let current = self
+            .focused
+            .and_then(|f| self.focusable.iter().position(|&x| x == f));
+        let prev = match current {
+            Some(0) | None => self.focusable.len() - 1,
+            Some(i) => i - 1,
+        };
+        self.set_focused(Some(self.focusable[prev]));
+        true
+    }
+
+    fn set_focused(&mut self, id: Option<HostId>) {
+        if self.focused == id {
+            return;
+        }
+        let old = self.focused;
+        self.focused = id;
+        if let Some(old_id) = old {
+            self.pending_events
+                .push(DomEvent::Focus(FocusEvent::new_minimal(
+                    FocusKind::Blur,
+                    old_id,
+                )));
+        }
+        if let Some(new_id) = id {
+            self.pending_events
+                .push(DomEvent::Focus(FocusEvent::new_minimal(
+                    FocusKind::Focus,
+                    new_id,
+                )));
+        }
+        self.dirty = true;
     }
 
     fn translate_resize(&mut self) {
@@ -631,7 +1569,7 @@ impl TuiRenderer {
             if let Some(taffy_id) = node.taffy {
                 let _ = self
                     .taffy
-                    .set_style(taffy_id, kou_layout::to_taffy(&node.style));
+                    .set_style(taffy_id, taffy_style_for(&node.style, node.tag));
             }
         }
         self.dirty = true;
@@ -661,18 +1599,17 @@ impl Renderer for TuiRenderer {
                     Ok(cev::Event::Resize(_, _)) => self.translate_resize(),
                     Ok(cev::Event::FocusGained) => {
                         if let Some(t) = self.focused {
-                            self.pending_events.push(DomEvent::Focus(FocusEvent {
-                                kind: FocusKind::Focus,
-                                target: t,
-                            }));
+                            self.pending_events
+                                .push(DomEvent::Focus(FocusEvent::new_minimal(
+                                    FocusKind::Focus,
+                                    t,
+                                )));
                         }
                     }
                     Ok(cev::Event::FocusLost) => {
                         if let Some(t) = self.focused {
-                            self.pending_events.push(DomEvent::Focus(FocusEvent {
-                                kind: FocusKind::Blur,
-                                target: t,
-                            }));
+                            self.pending_events
+                                .push(DomEvent::Focus(FocusEvent::new_minimal(FocusKind::Blur, t)));
                         }
                     }
                     _ => break,
@@ -683,17 +1620,63 @@ impl Renderer for TuiRenderer {
             sink.push(ev);
         }
     }
+
+    fn focus(&mut self, id: HostId) {
+        if self.nodes.contains_key(&id) {
+            self.set_focused(Some(id));
+        }
+    }
+
+    fn bounding_rect(&self, id: HostId) -> Option<Rect> {
+        let node = self.nodes.get(&id)?;
+        let taffy_id = node.taffy?;
+        let layout = self.taffy.layout(taffy_id).ok()?;
+        Some(Rect {
+            x: layout.location.x as f64,
+            y: layout.location.y as f64,
+            width: layout.size.width as f64,
+            height: layout.size.height as f64,
+        })
+    }
+
+    fn scroll_to(&mut self, id: HostId, x: f64, y: f64, _behavior: ScrollBehavior) {
+        if let Some(node) = self.nodes.get_mut(&id) {
+            node.style.scroll_x = x as f32;
+            node.style.scroll_y = y as f32;
+            // Mirror into the renderer-managed auto-scroll slot when
+            // the node opts into scroll containers, so the next paint
+            // reflects the requested offset.
+            if node.style.overflow == kou_style::Overflow::Scroll {
+                self.auto_scroll.insert(id, (x as f32, y as f32));
+            }
+        }
+        self.dirty = true;
+    }
+
+    fn request_redraw(&mut self) {
+        self.dirty = true;
+        self.needs_full_repaint = true;
+    }
+
+    fn platform(&self) -> Platform {
+        Platform::Tui
+    }
+
+    fn supports_delegation(&self) -> bool {
+        false
+    }
 }
 
 impl TuiRenderer {
     fn apply_one(&mut self, m: &Mutation) {
         match m {
-            Mutation::CreateElement { id, tag } => {
+            Mutation::CreateElement { id, tag, .. } => {
                 let node = TuiNode::new_element(*tag);
                 let tnode = self.taffy.new_leaf(taffy::Style::default()).expect("taffy");
                 let mut node = node;
                 node.taffy = Some(tnode);
                 self.nodes.insert(*id, node);
+                self.focus_chain_dirty = true;
             }
             Mutation::CreateText { id, text } => {
                 // Real size (with cascaded font_size) is set by
@@ -706,15 +1689,84 @@ impl TuiRenderer {
                 node.taffy = Some(tnode);
                 self.nodes.insert(*id, node);
             }
-            Mutation::RemoveNode { id } => self.remove_subtree(*id),
+            Mutation::CreateComment { id, .. } => {
+                // Comments take no space and never paint, but we still
+                // need a node entry so the reconciler can `AppendChild`
+                // / `RemoveNode` them.
+                let mut node = TuiNode::new_element(ElementTag::Comment);
+                let tnode = self
+                    .taffy
+                    .new_leaf(taffy::Style {
+                        display: taffy::Display::None,
+                        ..Default::default()
+                    })
+                    .expect("taffy");
+                node.taffy = Some(tnode);
+                self.nodes.insert(*id, node);
+            }
+            Mutation::CreatePlaceholder { id } => {
+                let mut node = TuiNode::new_element(ElementTag::Comment);
+                let tnode = self
+                    .taffy
+                    .new_leaf(taffy::Style {
+                        display: taffy::Display::None,
+                        ..Default::default()
+                    })
+                    .expect("taffy");
+                node.taffy = Some(tnode);
+                self.nodes.insert(*id, node);
+            }
+            Mutation::RemoveNode { id } => {
+                self.remove_subtree(*id);
+                self.focus_chain_dirty = true;
+            }
             Mutation::SetAttribute { id, name, value } => {
                 if let Some(n) = self.nodes.get_mut(id) {
-                    n.attrs.insert(name.clone(), value.clone());
+                    n.attrs.insert(*name, value.clone());
+                }
+                if matches!(
+                    name,
+                    AttrName::TabIndex | AttrName::Disabled | AttrName::Hidden
+                ) {
+                    self.focus_chain_dirty = true;
                 }
             }
             Mutation::RemoveAttribute { id, name } => {
                 if let Some(n) = self.nodes.get_mut(id) {
                     n.attrs.remove(name);
+                }
+                if matches!(
+                    name,
+                    AttrName::TabIndex | AttrName::Disabled | AttrName::Hidden
+                ) {
+                    self.focus_chain_dirty = true;
+                }
+            }
+            Mutation::BatchSetAttributes { id, pairs } => {
+                let mut focus_touched = false;
+                if let Some(n) = self.nodes.get_mut(id) {
+                    for (name, value) in pairs {
+                        n.attrs.insert(*name, value.clone());
+                        if matches!(
+                            name,
+                            AttrName::TabIndex | AttrName::Disabled | AttrName::Hidden
+                        ) {
+                            focus_touched = true;
+                        }
+                    }
+                }
+                if focus_touched {
+                    self.focus_chain_dirty = true;
+                }
+            }
+            Mutation::SetProperty { id, name, value } => {
+                if let Some(n) = self.nodes.get_mut(id) {
+                    n.props.insert(*name, value.clone());
+                }
+            }
+            Mutation::RemoveProperty { id, name } => {
+                if let Some(n) = self.nodes.get_mut(id) {
+                    n.props.remove(name);
                 }
             }
             Mutation::SetText { id, text } => {
@@ -724,12 +1776,71 @@ impl TuiRenderer {
                     n.text = Some(text.clone());
                 }
             }
+            Mutation::SetInnerHtml { id, html } => {
+                // The TUI has no HTML parser. Fall back to treating the
+                // payload as plain text so at least *something* is
+                // visible — better than silently dropping it.
+                if let Some(n) = self.nodes.get_mut(id) {
+                    n.text = Some(html.clone());
+                }
+            }
             Mutation::SetStyle { id, style } => {
                 if let Some(n) = self.nodes.get_mut(id) {
                     n.style = style.clone();
                     if let Some(t) = n.taffy {
-                        let _ = self.taffy.set_style(t, kou_layout::to_taffy(style));
+                        let _ = self.taffy.set_style(t, taffy_style_for(style, n.tag));
                     }
+                }
+            }
+            Mutation::SetStyleProperty { .. } | Mutation::RemoveStyleProperty { .. } => {
+                // Granular per-property style overrides are a Phase-3
+                // feature; the TUI honours the full `SetStyle` reset
+                // only.
+            }
+            Mutation::AddClass { id, name }
+            | Mutation::RemoveClass { id, name }
+            | Mutation::ToggleClass { id, name } => {
+                // Persist the class set so `attrs[Class]` still reflects
+                // the live value, but classes don't drive any TUI
+                // behaviour today.
+                if let Some(n) = self.nodes.get_mut(id) {
+                    let existing = match n.attrs.get(&AttrName::Class) {
+                        Some(AttrValue::Str(s)) => s.to_string(),
+                        _ => String::new(),
+                    };
+                    let mut classes: Vec<&str> = existing.split_whitespace().collect();
+                    match m {
+                        Mutation::AddClass { .. } => {
+                            if !classes.iter().any(|c| *c == name.as_ref()) {
+                                classes.push(name.as_ref());
+                            }
+                        }
+                        Mutation::RemoveClass { .. } => {
+                            classes.retain(|c| *c != name.as_ref());
+                        }
+                        Mutation::ToggleClass { .. } => {
+                            if let Some(pos) = classes.iter().position(|c| *c == name.as_ref()) {
+                                classes.remove(pos);
+                            } else {
+                                classes.push(name.as_ref());
+                            }
+                        }
+                        _ => unreachable!(),
+                    }
+                    let joined = classes.join(" ");
+                    n.attrs
+                        .insert(AttrName::Class, AttrValue::Str(joined.into()));
+                }
+            }
+            Mutation::SetClassList { id, classes } => {
+                if let Some(n) = self.nodes.get_mut(id) {
+                    let joined = classes
+                        .iter()
+                        .map(|c| c.as_ref())
+                        .collect::<Vec<_>>()
+                        .join(" ");
+                    n.attrs
+                        .insert(AttrName::Class, AttrValue::Str(joined.into()));
                 }
             }
             Mutation::AppendChild { parent, child } => {
@@ -746,6 +1857,7 @@ impl TuiRenderer {
                     c.parent = Some(*parent);
                 }
                 self.sync_taffy_children(*parent);
+                self.focus_chain_dirty = true;
             }
             Mutation::InsertBefore {
                 parent,
@@ -766,14 +1878,66 @@ impl TuiRenderer {
                     c.parent = Some(*parent);
                 }
                 self.sync_taffy_children(*parent);
+                self.focus_chain_dirty = true;
+            }
+            Mutation::InsertAfter {
+                parent,
+                new_child,
+                anchor,
+            } => {
+                if let Some(p) = self.nodes.get_mut(parent) {
+                    p.children.retain(|existing| existing != new_child);
+                    let pos = p.children.iter().position(|c| c == anchor);
+                    match pos {
+                        Some(i) => p.children.insert(i + 1, *new_child),
+                        None => p.children.push(*new_child),
+                    }
+                }
+                if let Some(c) = self.nodes.get_mut(new_child) {
+                    c.parent = Some(*parent);
+                }
+                self.sync_taffy_children(*parent);
+                self.focus_chain_dirty = true;
+            }
+            Mutation::MoveChild {
+                parent,
+                child,
+                to_index,
+            } => {
+                if let Some(p) = self.nodes.get_mut(parent) {
+                    p.children.retain(|c| c != child);
+                    let idx = (*to_index as usize).min(p.children.len());
+                    p.children.insert(idx, *child);
+                }
+                self.sync_taffy_children(*parent);
+                self.focus_chain_dirty = true;
+            }
+            Mutation::ReplaceWith { id, replacement } => {
+                // Swap `replacement` into `id`'s slot under the same
+                // parent, then drop the displaced subtree.
+                if let Some(parent_id) = self.nodes.get(id).and_then(|n| n.parent) {
+                    if let Some(p) = self.nodes.get_mut(&parent_id) {
+                        let pos = p.children.iter().position(|c| c == id);
+                        p.children.retain(|c| c != replacement && c != id);
+                        let idx = pos.unwrap_or(p.children.len());
+                        p.children.insert(idx, *replacement);
+                    }
+                    if let Some(c) = self.nodes.get_mut(replacement) {
+                        c.parent = Some(parent_id);
+                    }
+                    self.sync_taffy_children(parent_id);
+                }
+                self.remove_subtree(*id);
+                self.focus_chain_dirty = true;
             }
             Mutation::RemoveChild { parent, child } => {
                 if let Some(p) = self.nodes.get_mut(parent) {
                     p.children.retain(|c| c != child);
                 }
                 self.sync_taffy_children(*parent);
+                self.focus_chain_dirty = true;
             }
-            Mutation::AttachListener { id, kind } => {
+            Mutation::AttachListener { id, kind, .. } => {
                 if let Some(n) = self.nodes.get_mut(id) {
                     n.listeners.insert(*kind);
                 }
@@ -783,6 +1947,10 @@ impl TuiRenderer {
                     n.listeners.remove(kind);
                 }
             }
+            // PublishRef / Hydrate / Claim are handled higher up the
+            // stack — the TUI doesn't do SSR and refs are wired through
+            // `kou-core` directly.
+            _ => {}
         }
     }
 
@@ -900,6 +2068,36 @@ struct ClipRect {
     h: i32,
 }
 
+/// Same shape as `ClipRect` but in pre-rounded layout coordinates —
+/// hit-testing needs the unsnapped numbers so a click on a half-cell
+/// boundary doesn't fall through.
+#[derive(Copy, Clone, Debug)]
+struct ClipRectF {
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+}
+
+impl ClipRectF {
+    fn contains(&self, x: f32, y: f32) -> bool {
+        x >= self.x && y >= self.y && x < self.x + self.w && y < self.y + self.h
+    }
+
+    fn intersect(self, other: ClipRectF) -> ClipRectF {
+        let x = self.x.max(other.x);
+        let y = self.y.max(other.y);
+        let right = (self.x + self.w).min(other.x + other.w);
+        let bottom = (self.y + self.h).min(other.y + other.h);
+        ClipRectF {
+            x,
+            y,
+            w: (right - x).max(0.0),
+            h: (bottom - y).max(0.0),
+        }
+    }
+}
+
 impl ClipRect {
     fn contains(&self, x: i32, y: i32) -> bool {
         x >= self.x && y >= self.y && x < self.x + self.w && y < self.y + self.h
@@ -929,11 +2127,15 @@ struct TermBuffer {
     clip_stack: Vec<ClipRect>,
 }
 
-#[derive(Copy, Clone, PartialEq, Eq)]
+#[derive(Copy, Clone, PartialEq)]
 struct Cell {
     ch: char,
     fg: Color,
     bg: Color,
+    /// Terminal `reverse` (SGR 7) attribute. When `true` the terminal
+    /// swaps fg/bg at display time. Used by border styles 2/3 from
+    /// Textual's `BORDER_LOCATIONS` table (the cross-combinations).
+    reverse: bool,
 }
 
 impl Default for Cell {
@@ -942,6 +2144,7 @@ impl Default for Cell {
             ch: ' ',
             fg: Color::WHITE,
             bg: Color::TRANSPARENT,
+            reverse: false,
         }
     }
 }
@@ -989,6 +2192,21 @@ impl TermBuffer {
             for dx in 0..w {
                 if let Some(cell) = self.cell_mut(x + dx, y + dy) {
                     cell.bg = color;
+                }
+            }
+        }
+    }
+
+    /// Composite `overlay` over the existing background of every cell
+    /// in the rectangle. Used for translucent tints (e.g. the focus
+    /// glow on an input) — `fill_rect` would just stamp the overlay
+    /// flat, but this keeps the colour underneath visible through the
+    /// overlay's alpha.
+    fn tint_rect(&mut self, x: i32, y: i32, w: i32, h: i32, overlay: Color) {
+        for dy in 0..h {
+            for dx in 0..w {
+                if let Some(cell) = self.cell_mut(x + dx, y + dy) {
+                    cell.bg = blend_over(overlay, cell.bg);
                 }
             }
         }
@@ -1138,12 +2356,13 @@ impl TermBuffer {
     fn flush(&self, out: &mut Stdout) -> io::Result<()> {
         let mut cur_fg: Option<Color> = None;
         let mut cur_bg: Option<Color> = None;
+        let mut cur_reverse = false;
         queue!(out, SetAttribute(Attribute::Reset))?;
         for y in 0..self.rows {
             queue!(out, cursor::MoveTo(0, y as u16))?;
             for x in 0..self.cols {
                 let cell = self.cells[y * self.cols + x];
-                apply_cell_colors(out, &mut cur_fg, &mut cur_bg, cell)?;
+                apply_cell_colors(out, &mut cur_fg, &mut cur_bg, &mut cur_reverse, cell)?;
                 queue!(out, Print(cell.ch))?;
             }
         }
@@ -1160,6 +2379,7 @@ impl TermBuffer {
 
         let mut cur_fg: Option<Color> = None;
         let mut cur_bg: Option<Color> = None;
+        let mut cur_reverse = false;
         let mut cursor_at: Option<(usize, usize)> = None;
         queue!(out, SetAttribute(Attribute::Reset))?;
 
@@ -1173,7 +2393,7 @@ impl TermBuffer {
                 if cursor_at != Some((x, y)) {
                     queue!(out, cursor::MoveTo(x as u16, y as u16))?;
                 }
-                apply_cell_colors(out, &mut cur_fg, &mut cur_bg, new_cell)?;
+                apply_cell_colors(out, &mut cur_fg, &mut cur_bg, &mut cur_reverse, new_cell)?;
                 queue!(out, Print(new_cell.ch))?;
                 cursor_at = Some((x + 1, y));
             }
@@ -1183,38 +2403,306 @@ impl TermBuffer {
     }
 }
 
-/// Emit the foreground / background escape sequences for `cell`, but only
-/// when they differ from `cur_fg` / `cur_bg`. Updates the trackers in place.
+/// Emit the SGR escape sequences for `cell`, but only when they differ
+/// from the cached state (`cur_fg` / `cur_bg` / `cur_reverse`).
+///
+/// Cells may carry semi-transparent colours (`alpha < 255`). Terminals
+/// can't render partial transparency, so we composite against the
+/// terminal default (black) and emit an opaque RGB triplet instead.
 fn apply_cell_colors(
     out: &mut Stdout,
     cur_fg: &mut Option<Color>,
     cur_bg: &mut Option<Color>,
+    cur_reverse: &mut bool,
     cell: Cell,
 ) -> io::Result<()> {
-    if *cur_fg != Some(cell.fg) {
-        queue!(out, SetForegroundColor(to_xcolor(cell.fg)))?;
-        *cur_fg = Some(cell.fg);
-    }
-    if *cur_bg != Some(cell.bg) {
-        if cell.bg.a == 0 {
-            queue!(out, cstyle::ResetColor)?;
-            *cur_bg = Some(Color::TRANSPARENT);
-            if let Some(fg) = *cur_fg {
-                queue!(out, SetForegroundColor(to_xcolor(fg)))?;
-            }
+    // ── reverse attribute ────────────────────────────────────────
+    // Textual's cross-combination border styles (BORDER_LOCATIONS
+    // values 2 and 3) emit `reverse=True` so the terminal itself
+    // flips fg/bg.  We reproduce the exact SGR stream here.
+    if cell.reverse != *cur_reverse {
+        if cell.reverse {
+            queue!(out, SetAttribute(Attribute::Reverse))?;
         } else {
-            queue!(out, SetBackgroundColor(to_xcolor(cell.bg)))?;
-            *cur_bg = Some(cell.bg);
+            queue!(out, SetAttribute(Attribute::NoReverse))?;
+        }
+        *cur_reverse = cell.reverse;
+        // The *displayed* colours change when reverse toggles, so
+        // force re-emit even if the raw values haven't changed.
+        *cur_fg = None;
+        *cur_bg = None;
+    }
+
+    // ── colour compositing ───────────────────────────────────────
+    // Background composite: transparent → reset, partial → blend over
+    // black, opaque → keep as-is.
+    let bg_resolved = match cell.bg.alpha() {
+        0 => None,
+        255 => Some(cell.bg),
+        _ => Some(blend_over(cell.bg, Color::BLACK)),
+    };
+    // Foreground composite: when partially transparent, blend over the
+    // *resolved* background so the user actually sees the colour.
+    let fg_bg = bg_resolved.unwrap_or(Color::BLACK);
+    let fg_resolved = if cell.fg.alpha() == 255 {
+        cell.fg
+    } else {
+        blend_over(cell.fg, fg_bg)
+    };
+
+    if *cur_fg != Some(fg_resolved) {
+        queue!(out, SetForegroundColor(to_xcolor(fg_resolved)))?;
+        *cur_fg = Some(fg_resolved);
+    }
+    let cur_bg_color = bg_resolved.unwrap_or(Color::TRANSPARENT);
+    if *cur_bg != Some(cur_bg_color) {
+        match bg_resolved {
+            None => {
+                queue!(out, cstyle::ResetColor)?;
+                *cur_bg = Some(Color::TRANSPARENT);
+                // ResetColor clears reverse too — re-establish it.
+                if *cur_reverse {
+                    queue!(out, SetAttribute(Attribute::Reverse))?;
+                }
+                if let Some(fg) = *cur_fg {
+                    queue!(out, SetForegroundColor(to_xcolor(fg)))?;
+                }
+            }
+            Some(bg) => {
+                queue!(out, SetBackgroundColor(to_xcolor(bg)))?;
+                *cur_bg = Some(bg);
+            }
         }
     }
     Ok(())
 }
 
+/// Flatten a `Dimension` to logical pixels when possible. Returns
+/// `None` for units the TUI can't resolve without extra context
+/// (`Percent`, `Em`, `Vw`, …).
+fn dimension_to_px(d: &Dimension) -> Option<f32> {
+    match d {
+        Dimension::Length(v) | Dimension::Px(v) => Some(*v),
+        _ => None,
+    }
+}
+
+/// Convert `style` to `taffy::Style`, applying the renderer's
+/// user-agent defaults for `box-sizing`.
+///
+/// `BoxSizing::Auto` (the framework default) means "the renderer
+/// decides". For form widgets — `Input` and `TextArea` — we collapse
+/// it to `border-box` so a declared height stays the *outer* height
+/// even when a border is added. That matches Textual's `Input`
+/// (`height: 3` ⇒ 1 border + 1 content + 1 border) and the TUI
+/// expectation that `min_height(3) + border(1)` produces a 3-row
+/// widget, not a 5-row one. Every other tag keeps the CSS-historical
+/// `content-box`. An explicit `ContentBox` / `BorderBox` always wins.
+fn taffy_style_for(style: &Style, tag: ElementTag) -> taffy::Style {
+    let mut out = kou_layout::to_taffy(style);
+    if matches!(style.box_sizing, BoxSizing::Auto)
+        && matches!(tag, ElementTag::Input | ElementTag::TextArea)
+    {
+        out.box_sizing = taffy::BoxSizing::BorderBox;
+    }
+    out
+}
+
+/// Default colour for a focused `Input` / `TextArea` border — matches
+/// Textual's `$border` from the `catppuccin-mocha` (a.k.a.
+/// `textual-dark`) theme. Soft lavender; reads as "active" against
+/// both light and dark surfaces.
+const INPUT_BORDER_FOCUSED: Color = Color::rgb(0xb4, 0xbe, 0xfe);
+
+/// Default colour for an unfocused `Input` / `TextArea` border —
+/// matches Textual's `$border-blurred` from the same theme: a muted
+/// blue-grey that recedes into the surface fill.
+const INPUT_BORDER_BLURRED: Color = Color::rgb(0x58, 0x5b, 0x70);
+
+/// Pick the colour a focused text input should outline itself with
+/// when the user *has* declared their own border style on the widget.
+/// We keep their declared shade as the default and only swap in a
+/// fallback accent if the slot is left at the renderer's neutral.
+fn node_focus_accent(_nodes: &FxHashMap<HostId, TuiNode>, _own_border_color: &Color) -> Color {
+    // Per-node accent resolution (caret_color / accent_color cascade)
+    // is a follow-up; for now we route every focused-frame repaint
+    // through the same Textual-default shade we use for the synthetic
+    // border, so user-declared and synthetic borders agree on focus.
+    INPUT_BORDER_FOCUSED
+}
+
+/// Which of Textual's four border-cell styles to apply.
+///
+/// Mirrors Textual's `BORDER_LOCATIONS` values (0–3):
+///
+/// | Value | Textual expression | Effective display |
+/// |-------|---------------------------------------------|----------------------------|
+/// | 0 | `inner.rich_style` | fg=border, bg=widget |
+/// | 1 | `outer.rich_style` | fg=border, bg=parent |
+/// | 2 | `Style(outer.bg, inner.fg, reverse=True)` | fg=border, bg=parent (rev) |
+/// | 3 | `Style(inner.bg, outer.fg, reverse=True)` | fg=border, bg=widget (rev) |
+///
+/// Styles 2 and 3 use the terminal `reverse` attribute exactly as
+/// Textual emits it, so the byte stream to the terminal matches.
+#[derive(Copy, Clone, Debug)]
+enum BorderBg {
+    /// Style 0 — widget background, border foreground.
+    Inner,
+    /// Style 1 — parent background, border foreground.
+    Outer,
+    /// Style 2 — `reverse` with parent-bg as emitted fg, border-color
+    /// as emitted bg.  Terminal swaps them → display matches Outer.
+    CrossOuter,
+    /// Style 3 — `reverse` with widget-bg as emitted fg, border-color
+    /// as emitted bg.  Terminal swaps them → display matches Inner.
+    CrossInner,
+}
+
+/// 3×3 matrix of border glyphs:
+/// rows = (top, middle, bottom), cols = (left, fill, right).
+type BorderGlyphs = [[char; 3]; 3];
+
+/// 3×3 matrix of background-source pickers, one per glyph cell.
+type BorderLocations = [[BorderBg; 3]; 3];
+
+/// Pick the glyphs and the per-cell background source for a given
+/// border style. Mirrors Textual's `BORDER_CHARS` / `BORDER_LOCATIONS`
+/// table so a TUI ported from there reads the same.
+fn border_table(style: BorderStyle, rounded: bool) -> (BorderGlyphs, BorderLocations) {
+    use BorderBg::*;
+    // Convenience: rows of widget-bg glyphs.
+    const INNER_3: [BorderBg; 3] = [Inner, Inner, Inner];
+    const OUTER_3: [BorderBg; 3] = [Outer, Outer, Outer];
+
+    let chars: BorderGlyphs = match style {
+        BorderStyle::Solid if rounded => [['╭', '─', '╮'], ['│', ' ', '│'], ['╰', '─', '╯']],
+        BorderStyle::Solid
+        | BorderStyle::Groove
+        | BorderStyle::Ridge
+        | BorderStyle::Inset
+        | BorderStyle::Outset => [['┌', '─', '┐'], ['│', ' ', '│'], ['└', '─', '┘']],
+        BorderStyle::Round => [['╭', '─', '╮'], ['│', ' ', '│'], ['╰', '─', '╯']],
+        BorderStyle::Double => [['╔', '═', '╗'], ['║', ' ', '║'], ['╚', '═', '╝']],
+        BorderStyle::Dashed => [['┏', '╍', '┓'], ['╏', ' ', '╏'], ['┗', '╍', '┛']],
+        BorderStyle::Dotted => [['┌', '┄', '┐'], ['┆', ' ', '┆'], ['└', '┄', '┘']],
+        BorderStyle::Heavy => [['┏', '━', '┓'], ['┃', ' ', '┃'], ['┗', '━', '┛']],
+        BorderStyle::Ascii => [['+', '-', '+'], ['|', ' ', '|'], ['+', '-', '+']],
+        BorderStyle::Inner => [['▗', '▄', '▖'], ['▐', ' ', '▌'], ['▝', '▀', '▘']],
+        BorderStyle::Outer => [['▛', '▀', '▜'], ['▌', ' ', '▐'], ['▙', '▄', '▟']],
+        BorderStyle::Thick => [['█', '▀', '█'], ['█', ' ', '█'], ['█', '▄', '█']],
+        BorderStyle::Block => [['▄', '▄', '▄'], ['█', ' ', '█'], ['▀', '▀', '▀']],
+        BorderStyle::Hkey => [['▔', '▔', '▔'], [' ', ' ', ' '], ['▁', '▁', '▁']],
+        BorderStyle::Vkey => [['▏', ' ', '▕'], ['▏', ' ', '▕'], ['▏', ' ', '▕']],
+        BorderStyle::Tall => [['▊', '▔', '▎'], ['▊', ' ', '▎'], ['▊', '▁', '▎']],
+        BorderStyle::Wide => [['▁', '▁', '▁'], ['▎', ' ', '▊'], ['▔', '▔', '▔']],
+        BorderStyle::Panel => [['▊', '█', '▎'], ['▊', ' ', '▎'], ['▊', '▁', '▎']],
+        BorderStyle::Tab => [['▁', '▁', '▁'], ['▎', ' ', '▊'], ['▔', '▔', '▔']],
+        BorderStyle::None | BorderStyle::Hidden | BorderStyle::Blank => {
+            [[' ', ' ', ' '], [' ', ' ', ' '], [' ', ' ', ' ']]
+        }
+        _ => [['┌', '─', '┐'], ['│', ' ', '│'], ['└', '─', '┘']],
+    };
+
+    // Where each border cell pulls its background from. Mirrors
+    // Textual's `BORDER_LOCATIONS` table verbatim — the half-block
+    // families (`Inner`, `Outer`, `Block`, `Tall`, `Panel`, `Wide`,
+    // `Tab`) lean on the parent's bg to fake depth, every other style
+    // sits flush on the widget's own fill.
+    let locations: BorderLocations = match style {
+        BorderStyle::Inner => [OUTER_3, OUTER_3, OUTER_3],
+        BorderStyle::Block => [OUTER_3, INNER_3, OUTER_3],
+        BorderStyle::Tall => [
+            [CrossOuter, Inner, Outer],
+            [CrossOuter, Inner, Outer],
+            [CrossOuter, Inner, Outer],
+        ],
+        BorderStyle::Panel => [
+            [CrossOuter, Inner, Outer],
+            [CrossOuter, Inner, Outer],
+            [CrossOuter, Inner, Outer],
+        ],
+        BorderStyle::Wide | BorderStyle::Tab => [OUTER_3, [Inner, Outer, CrossInner], OUTER_3],
+        _ => [INNER_3, INNER_3, INNER_3],
+    };
+
+    (chars, locations)
+}
+
 fn to_xcolor(c: Color) -> XColor {
-    XColor::Rgb {
-        r: c.r,
-        g: c.g,
-        b: c.b,
+    let [r, g, b, _a] = c.to_srgb_u8();
+    XColor::Rgb { r, g, b }
+}
+
+/// Multiply the alpha channel by `factor` (clamped to `0..=1`).
+/// Used for opacity cascade — every nested node multiplies the
+/// effective opacity, so a 50% wrapper around a 50% child shows
+/// through at 25%.
+fn scale_alpha(c: Color, factor: f32) -> Color {
+    if factor >= 0.999 {
+        return c;
+    }
+    let factor = factor.clamp(0.0, 1.0);
+    let [r, g, b, a] = c.to_srgb_u8();
+    let new_a = (a as f32 * factor).round().clamp(0.0, 255.0) as u8;
+    Color::rgba(r, g, b, new_a)
+}
+
+/// Alpha-composite `fg` over `bg` (Porter-Duff "over"). Returns an
+/// opaque sRGB colour — terminals only paint solid cells.
+fn blend_over(fg: Color, bg: Color) -> Color {
+    let [fr, fg_b, fb, fa] = fg.to_srgb_u8();
+    let [br, bg_b, bb, _] = bg.to_srgb_u8();
+    if fa == 255 {
+        return Color::rgb(fr, fg_b, fb);
+    }
+    if fa == 0 {
+        return Color::rgb(br, bg_b, bb);
+    }
+    let a = fa as f32 / 255.0;
+    let r = (fr as f32 * a + br as f32 * (1.0 - a)).round() as u8;
+    let g = (fg_b as f32 * a + bg_b as f32 * (1.0 - a)).round() as u8;
+    let b = (fb as f32 * a + bb as f32 * (1.0 - a)).round() as u8;
+    Color::rgb(r, g, b)
+}
+
+/// `true` when *any* border side has a non-`None` style and a width.
+fn border_has_visible_edge(edges: &BorderEdges) -> bool {
+    let any = [&edges.top, &edges.right, &edges.bottom, &edges.left];
+    any.iter().any(|side| {
+        !matches!(side.style, BorderStyle::None | BorderStyle::Hidden)
+            && dimension_to_px(&side.width)
+                .map(|w| w > 0.0)
+                .unwrap_or(false)
+    })
+}
+
+/// `true` when any corner of `radius` has a non-zero value.
+fn border_radius_is_set(radius: &BorderRadius) -> bool {
+    let nonzero = |v: &BorderRadiusValue| match v {
+        BorderRadiusValue::Single(d) => dimension_to_px(d).map(|x| x > 0.0).unwrap_or(false),
+        BorderRadiusValue::Elliptical(a, b) => {
+            dimension_to_px(a).map(|x| x > 0.0).unwrap_or(false)
+                || dimension_to_px(b).map(|x| x > 0.0).unwrap_or(false)
+        }
+    };
+    nonzero(&radius.top_left)
+        || nonzero(&radius.top_right)
+        || nonzero(&radius.bottom_left)
+        || nonzero(&radius.bottom_right)
+}
+
+/// Compute the horizontal offset to honour `text-align` inside a box
+/// of width `box_w` containing text of width `text_w`.
+fn text_align_offset(align: TextAlign, box_w: f32, text_w: f32) -> f32 {
+    if text_w >= box_w {
+        return 0.0;
+    }
+    match align {
+        TextAlign::Center => ((box_w - text_w) / 2.0).max(0.0),
+        TextAlign::Right | TextAlign::End => (box_w - text_w).max(0.0),
+        TextAlign::Justify | TextAlign::JustifyAll => 0.0,
+        // `Start` / `Left` / `MatchParent` all hug the left in LTR.
+        _ => 0.0,
     }
 }
 
@@ -1303,6 +2791,7 @@ fn install_panic_hook(options: &LaunchOptions) {
         let previous = std::panic::take_hook();
         std::panic::set_hook(Box::new(move |info| {
             let mut out = io::stdout();
+            let _ = execute!(out, cev::PopKeyboardEnhancementFlags);
             if mouse {
                 let _ = execute!(out, cev::DisableMouseCapture);
             }

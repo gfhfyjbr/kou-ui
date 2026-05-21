@@ -17,6 +17,7 @@ fn first_click_target(reconciler: &Reconciler<NoOpRenderer>) -> HostId {
             Mutation::AttachListener {
                 id,
                 kind: EventKind::Click,
+                ..
             } => Some(*id),
             _ => None,
         })
@@ -24,11 +25,11 @@ fn first_click_target(reconciler: &Reconciler<NoOpRenderer>) -> HostId {
 }
 
 fn click(reconciler: &mut Reconciler<NoOpRenderer>, target: HostId) {
-    reconciler.renderer_mut().push_event(DomEvent::Click(ClickEvent {
+    reconciler.renderer_mut().push_event(DomEvent::Click(ClickEvent::new(
         target,
-        button: MouseButton::Left,
-        modifiers: Modifiers::empty(),
-    }));
+        MouseButton::Left,
+        Modifiers::empty(),
+    )));
     reconciler.tick();
 }
 
