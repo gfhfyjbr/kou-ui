@@ -193,6 +193,16 @@ fn is_interactive_tag(tag: ElementTag) -> bool {
     )
 }
 
+/// Tags that should show a "pressed" visual while the user is holding
+/// the mouse button down. Text inputs / textareas are deliberately
+/// excluded — the caret already telegraphs interaction and a darken
+/// flash would just look like a typo.
+fn is_pressable_tag(tag: ElementTag, input_type: Option<&str>) -> bool {
+    matches!(tag, ElementTag::Button)
+        || (matches!(tag, ElementTag::Input)
+            && matches!(input_type, Some("checkbox" | "radio" | "submit" | "reset" | "button")))
+}
+
 pub struct TuiRenderer {
     nodes: FxHashMap<HostId, TuiNode>,
     taffy: TaffyTree<()>,
@@ -507,6 +517,20 @@ impl TuiRenderer {
             * if node.is_disabled() { 0.5 } else { 1.0 })
         .clamp(0.0, 1.0);
 
+        // ── pressed/active state ────────────────────────────────
+        //
+        // While the user holds the mouse button down on a clickable
+        // control (button / checkbox / radio), darken the fill and
+        // flip the bevel so the rim reads as "pushed in". This is the
+        // TUI's stand-in for CSS `:active` and works regardless of
+        // whether the caller used the user-agent default style or
+        // brought their own — the visual is applied per paint, not
+        // baked into `node.style`. `set_pressed` (mouse-down/up
+        // dispatch) marks the frame dirty so the change actually
+        // reaches the screen.
+        let pressed_self = is_pressable_tag(node.tag, node.input_type())
+            && matches!(self.last_press, Some((press_id, _)) if press_id == id);
+
         // ── background fill ──────────────────────────────────────
         //
         // Fills the entire outer rect, *including* the border cells —
@@ -514,28 +538,48 @@ impl TuiRenderer {
         // visual model browsers use: `background-clip: border-box` is
         // the CSS default, so the colour fills out to the rim, and the
         // border draws on top of that fill.
+        //
+        // Opaque colours overwrite the cells entirely (so a positioned
+        // overlay actually masks the layer underneath). Semi-
+        // transparent colours blend through `tint_rect`, leaving the
+        // page glyphs intact — that's what makes a modal backdrop
+        // dim the page without erasing its text.
         let bg_color = node
             .style
             .background
             .or(node.style.background_color)
-            .map(|c| scale_alpha(c, effective_opacity));
+            .map(|c| {
+                let c = if pressed_self { c.darken(0.25) } else { c };
+                scale_alpha(c, effective_opacity)
+            });
         if let Some(bg) = bg_color {
-            buf.fill_rect(x as i32, y as i32, w as i32, h as i32, bg);
+            if bg.alpha() == 255 {
+                buf.fill_rect(x as i32, y as i32, w as i32, h as i32, bg);
+            } else {
+                buf.tint_rect(x as i32, y as i32, w as i32, h as i32, bg);
+            }
         }
 
         // ── focus tint ───────────────────────────────────────────
         //
         // Textual layers a `background-tint: $foreground 5%` over the
-        // surface when an input is focused. We mirror that here with a
-        // translucent overlay: ~10% white feels right on every theme
-        // and lets the underlying `FIELD_BG` still drive the perceived
-        // colour. Buttons / anchors with no own background get a
-        // bigger tint so the focus ring shows up.
+        // surface when an input is focused. We mirror that for the
+        // widgets where the tint is *helpful feedback* — text-like
+        // inputs (where the active row is what the user types into) —
+        // and skip it for stateful controls (checkbox / radio /
+        // submit-buttons): there the bg shift on focus reads as "the
+        // colour just changed for no reason", since the user already
+        // sees an unambiguous press / `[x]` / glow on the actual
+        // affordance.
         let focused_self = self.focused == Some(id);
         if focused_self {
-            let tint = if bg_color.is_some()
-                && matches!(node.tag, ElementTag::Input | ElementTag::TextArea)
-            {
+            let is_text_like = matches!(node.tag, ElementTag::TextArea)
+                || (matches!(node.tag, ElementTag::Input)
+                    && matches!(
+                        node.input_type().unwrap_or("text"),
+                        "text" | "email" | "url" | "tel" | "search" | "password" | "number"
+                    ));
+            let tint = if bg_color.is_some() && is_text_like {
                 Some(Color::rgba(255, 255, 255, 18))
             } else if bg_color.is_none() && matches!(node.tag, ElementTag::Button | ElementTag::A) {
                 Some(Color::rgba(60, 80, 120, 180))
@@ -566,13 +610,26 @@ impl TuiRenderer {
             // styles like `Inner` / `Block` / `Panel` can blend their
             // glyphs into the parent.
             let parent_bg = self.inherited_background(id);
+            // Bevelled controls show their pressed state by flipping
+            // the top/bottom edge colours — the highlight moves to the
+            // shadow side so the rim reads as recessed. Only allocate
+            // the swapped copy on the rare pressed frame.
+            let press_swapped;
+            let border_ref = if pressed_self {
+                let mut b = node.style.border.clone();
+                std::mem::swap(&mut b.top.color, &mut b.bottom.color);
+                press_swapped = b;
+                &press_swapped
+            } else {
+                &node.style.border
+            };
             self.draw_border(
                 buf,
                 x,
                 y,
                 w,
                 h,
-                &node.style.border,
+                border_ref,
                 &node.style.border_radius,
                 focused_self,
                 node.tag,
@@ -739,15 +796,22 @@ impl TuiRenderer {
 
         let kind = node.input_type().unwrap_or("text");
         match kind {
-            "checkbox" => {
-                let glyph = if node.input_checked() { "[x]" } else { "[ ]" };
+            "checkbox" | "radio" => {
+                let checked = node.input_checked();
+                let glyph = match (kind, checked) {
+                    ("checkbox", true) => "[x]",
+                    ("checkbox", false) => "[ ]",
+                    ("radio", true) => "(•)",
+                    _ => "( )",
+                };
+                // Centre the 3-cell glyph inside the inner box so the
+                // border-1 left/right edges stay visible even when the
+                // caller's `padding` is 0 (which is what the user-agent
+                // default style leaves it at).
+                let glyph_w = glyph.chars().count() as f32;
+                let glyph_x = (inner_x + (inner_w - glyph_w).max(0.0) / 2.0).round();
                 let fg = scale_alpha(node.style.color.unwrap_or(Color::WHITE), opacity);
-                buf.draw_text(inner_x as i32, text_y as i32, glyph, fg, None);
-            }
-            "radio" => {
-                let glyph = if node.input_checked() { "(•)" } else { "( )" };
-                let fg = scale_alpha(node.style.color.unwrap_or(Color::WHITE), opacity);
-                buf.draw_text(inner_x as i32, text_y as i32, glyph, fg, None);
+                buf.draw_text(glyph_x as i32, text_y as i32, glyph, fg, None);
             }
             _ => {
                 // Password inputs mask every character with `•`, but the
@@ -770,6 +834,48 @@ impl TuiRenderer {
                     .background
                     .or(node.style.background_color)
                     .unwrap_or(Color::TRANSPARENT);
+
+                // Bail out early when the content box has zero columns:
+                // we cannot show a single character, let alone a caret.
+                // Without this guard a `push_clip` with `w = 0` would be
+                // a no-op but a stray `draw_text` further down would
+                // still spill into siblings.
+                let inner_w_cells = inner_w.floor().max(0.0) as i32;
+                if inner_w_cells == 0 {
+                    return;
+                }
+
+                // Confine every glyph and the caret to the input's
+                // content box. Without this clip a value or placeholder
+                // wider than `inner_w` bleeds past the border and paints
+                // over the next sibling — the input stops behaving like
+                // an input. `text_y` is integer-rounded above; the field
+                // is single-line so a one-row clip is enough.
+                buf.push_clip(ClipRect {
+                    x: inner_x as i32,
+                    y: text_y as i32,
+                    w: inner_w_cells,
+                    h: 1,
+                });
+
+                // Horizontal scroll for the *value* — same UX as a
+                // browser `<input>` or Textual's `Input`. Once typing
+                // pushes the caret past the right edge, slide the
+                // visible window left so the caret stays in the
+                // rightmost cell. Placeholder text doesn't scroll (no
+                // caret to track), it just gets clipped.
+                let focused_here = self.focused == Some(self.id_of(node));
+                let value_chars = raw_value.chars().count();
+                let scroll = if focused_here && !dimmed {
+                    // One cell is reserved for the caret itself; without
+                    // this subtraction the caret would sit on the clip
+                    // boundary and get culled by `cell_mut`.
+                    let max_value_visible = (inner_w_cells as usize).saturating_sub(1);
+                    value_chars.saturating_sub(max_value_visible)
+                } else {
+                    0
+                };
+
                 if !text.is_empty() {
                     let mut fg = node.style.color.unwrap_or(Color::WHITE);
                     if dimmed {
@@ -780,7 +886,15 @@ impl TuiRenderer {
                         fg = scale_alpha(fg, 0.5);
                     }
                     let fg = scale_alpha(fg, opacity);
-                    buf.draw_text(inner_x as i32, text_y as i32, &text, fg, None);
+                    // `chars().skip(scroll)` drops whole code points, so
+                    // multi-byte characters never get sliced mid-byte.
+                    // The common `scroll == 0` path stays alloc-free.
+                    if scroll == 0 {
+                        buf.draw_text(inner_x as i32, text_y as i32, &text, fg, None);
+                    } else {
+                        let visible: String = text.chars().skip(scroll).collect();
+                        buf.draw_text(inner_x as i32, text_y as i32, &visible, fg, None);
+                    }
                 }
                 // Block cursor at the insertion point. We borrow
                 // Textual's model: paint a single cell with the cursor's
@@ -789,14 +903,15 @@ impl TuiRenderer {
                 // Drawing a block instead of `│` matches every modern
                 // terminal text input and survives bold/underline
                 // styling on the row.
-                let focused_here = self.focused == Some(self.id_of(node));
                 if focused_here && !is_password {
-                    let value_chars = raw_value.chars().count();
-                    let caret_col = inner_x as i32 + value_chars as i32;
-                    let limit_x = (inner_x + inner_w) as i32;
-                    if caret_col < limit_x
-                        && let Some(cell) = buf.cell_mut(caret_col, text_y as i32)
-                    {
+                    // `value_chars.saturating_sub(scroll)` is in
+                    // `[0, inner_w_cells - 1]` by construction — see the
+                    // `scroll` computation — so the caret never collides
+                    // with the clip's right edge. The clip still catches
+                    // the degenerate `inner_w_cells == 1` corner case.
+                    let caret_col =
+                        inner_x as i32 + value_chars.saturating_sub(scroll) as i32;
+                    if let Some(cell) = buf.cell_mut(caret_col, text_y as i32) {
                         // The cursor cell shows the character currently
                         // under it (a space when we're sitting past the
                         // last char) with inverted style.
@@ -822,6 +937,8 @@ impl TuiRenderer {
                         cell.bg = cursor_bg;
                     }
                 }
+
+                buf.pop_clip();
             }
         }
     }
@@ -936,19 +1053,19 @@ impl TuiRenderer {
             left_visible = left_v;
         }
 
-        // Focus recolour for `<input>` / `<textarea>` — Textual's
-        // `&:focus { border: tall $border; }`. The same accent applies
-        // to every visible side so a multi-coloured frame still reads
-        // as "active" on focus.
-        let resolve_fg = |side_color: Color| -> Color {
-            if synth_tall {
-                scale_alpha(side_color, opacity)
-            } else if focused && is_input_like {
-                scale_alpha(node_focus_accent(&self.nodes, &side_color), opacity)
-            } else {
-                scale_alpha(side_color, opacity)
-            }
-        };
+        // Focus recolour is only applied to the *synthetic* `tall`
+        // frame that the renderer fabricates for un-styled inputs /
+        // textareas — there the colour is already swapped to
+        // `INPUT_BORDER_FOCUSED` up in the `synth_tall` branch, so we
+        // just need to preserve it through `scale_alpha`.
+        //
+        // When the caller declared their own border (e.g. the bevelled
+        // `Hkey` rim used by the user-agent button/checkbox defaults),
+        // each side keeps its own colour. Flattening every edge to a
+        // single accent on focus would wipe out the highlight/shadow
+        // story — including the pressed-state swap — and the rim would
+        // read as a uniform glow instead of a beveled key.
+        let resolve_fg = |side_color: Color| -> Color { scale_alpha(side_color, opacity) };
         let top_fg = resolve_fg(top_color);
         let right_fg = resolve_fg(right_color);
         let bottom_fg = resolve_fg(bottom_color);
@@ -1218,7 +1335,35 @@ impl TuiRenderer {
         match me.kind {
             cev::MouseEventKind::Down(btn) => {
                 let button = translate_mouse_button(btn);
-                self.last_press = Some((target, button));
+                // Resolve the press to the closest pressable ancestor
+                // so a click landing on a `<text>` glyph inside a
+                // `<button>` still flips the button's bevel. When the
+                // hit doesn't sit under any pressable element we fall
+                // back to the raw target — `last_press` is then used
+                // only for the synthesised Click pairing, the
+                // pressed-state visual just won't fire (correct: it's
+                // not a button).
+                let press_id = self.nearest_pressable_ancestor(target).unwrap_or(target);
+                self.last_press = Some((press_id, button));
+                // The pressed-state visual lives only in the renderer
+                // (it's not a virtual-DOM transition), so we have to
+                // ask for the next paint by hand — without this the
+                // bevel flip wouldn't reach the screen until some other
+                // event happened to invalidate the frame.
+                self.dirty = true;
+                // Web semantics: primary mouse-down moves focus to the
+                // nearest focusable ancestor of the hit target *before*
+                // the pointer/click events fire. This lets a text input
+                // start accepting keystrokes the instant the user
+                // presses the button, not on release. A miss into a
+                // non-focusable region leaves the existing focus alone —
+                // standard desktop behaviour, and it avoids stealing
+                // focus from a field the user is still typing into.
+                if button == MouseButton::Left
+                    && let Some(focus_target) = self.nearest_focusable_ancestor(target)
+                {
+                    self.set_focused(Some(focus_target));
+                }
                 self.pending_events
                     .push(DomEvent::Pointer(PointerEvent::new_minimal(
                         PointerKind::Down,
@@ -1238,13 +1383,23 @@ impl TuiRenderer {
                         button,
                         mods,
                     )));
+                // Click cancellation uses the *same* ancestor
+                // resolution as the press side, so the press / release
+                // pair is compared at the pressable ancestor level.
+                // Press on the text inside a button, release on the
+                // button background → both resolve to the button → the
+                // click still fires.
+                let release_id = self.nearest_pressable_ancestor(target).unwrap_or(target);
                 if let Some((press_target, press_btn)) = self.last_press.take()
                     && press_btn == button
-                    && press_target == target
+                    && press_target == release_id
                 {
                     self.pending_events
                         .push(DomEvent::Click(ClickEvent::new(target, button, mods)));
                 }
+                // Mirror of the mouse-down branch — clear the pressed
+                // tint by repainting now that `last_press` is gone.
+                self.dirty = true;
             }
             cev::MouseEventKind::Drag(_) | cev::MouseEventKind::Moved => {
                 let button = match me.kind {
@@ -1504,6 +1659,49 @@ impl TuiRenderer {
         if self.focus_chain_dirty {
             self.rebuild_focus_chain();
         }
+    }
+
+    /// Climb `id`'s parent chain looking for the closest host that is
+    /// part of the current focus chain. Used by click-to-focus so a
+    /// click landing on a non-focusable leaf — e.g. the text node
+    /// inside a `<button>` or the padding inside an `<input>` — still
+    /// focuses the enclosing widget. Returns `None` when no ancestor
+    /// (including `id` itself) is focusable.
+    ///
+    /// Linear `Vec::contains` is fine here: focusable chains in TUI
+    /// apps stay short (forms, menus, dialogs), and this only fires
+    /// once per primary mouse-down.
+    fn nearest_focusable_ancestor(&mut self, id: HostId) -> Option<HostId> {
+        self.ensure_focus_chain();
+        if self.focusable.is_empty() {
+            return None;
+        }
+        let mut cur = Some(id);
+        while let Some(host_id) = cur {
+            if self.focusable.contains(&host_id) {
+                return Some(host_id);
+            }
+            cur = self.nodes.get(&host_id).and_then(|n| n.parent);
+        }
+        None
+    }
+
+    /// Walk the parent chain to find the closest node that should show
+    /// a pressed-state visual (button / checkbox / radio / submit). A
+    /// click on a `<text>` glyph inside a `<button>` hit-tests to the
+    /// text node — without this resolution the bevel-flip and bg-darken
+    /// in `draw_node` wouldn't fire because `last_press.id` wouldn't
+    /// match the button's own id.
+    fn nearest_pressable_ancestor(&self, id: HostId) -> Option<HostId> {
+        let mut cur = Some(id);
+        while let Some(host_id) = cur {
+            let node = self.nodes.get(&host_id)?;
+            if is_pressable_tag(node.tag, node.input_type()) {
+                return Some(host_id);
+            }
+            cur = node.parent;
+        }
+        None
     }
 
     fn focus_next(&mut self) -> bool {
@@ -2187,26 +2385,45 @@ impl TermBuffer {
         self.cells.get_mut(y * self.cols + x)
     }
 
+    /// Opaque fill — replaces *everything* in each cell of the rect:
+    /// background, glyph (cleared to space) and foreground (cleared to
+    /// the new bg colour so a later text pass starts from a clean
+    /// canvas).
+    ///
+    /// Without the glyph / fg reset, a positioned overlay would let
+    /// the underlying text bleed through every cell its bg lands on
+    /// — the bg paints, but the old `cell.ch` from a sibling's
+    /// `draw_text` is still there, so the screen reads like the layer
+    /// stack didn't work.
     fn fill_rect(&mut self, x: i32, y: i32, w: i32, h: i32, color: Color) {
         for dy in 0..h {
             for dx in 0..w {
                 if let Some(cell) = self.cell_mut(x + dx, y + dy) {
+                    cell.ch = ' ';
+                    cell.fg = color;
                     cell.bg = color;
+                    cell.reverse = false;
                 }
             }
         }
     }
 
-    /// Composite `overlay` over the existing background of every cell
-    /// in the rectangle. Used for translucent tints (e.g. the focus
-    /// glow on an input) — `fill_rect` would just stamp the overlay
-    /// flat, but this keeps the colour underneath visible through the
-    /// overlay's alpha.
+    /// Composite `overlay` over every cell in the rect — both bg
+    /// *and* fg blend through alpha so glyphs (text, half-block
+    /// border edges) dim along with their background. Without
+    /// tinting fg too, a translucent backdrop only darkens the
+    /// page's empty cells while glyph foregrounds keep their full
+    /// brightness — a bevel highlight stays neon-bright on a
+    /// blackened backdrop and "doesn't look perekryty".
+    ///
+    /// Used for translucent layers (modal backdrops, focus glows).
+    /// For opaque overwrites prefer [`TermBuffer::fill_rect`].
     fn tint_rect(&mut self, x: i32, y: i32, w: i32, h: i32, overlay: Color) {
         for dy in 0..h {
             for dx in 0..w {
                 if let Some(cell) = self.cell_mut(x + dx, y + dy) {
                     cell.bg = blend_over(overlay, cell.bg);
+                    cell.fg = blend_over(overlay, cell.fg);
                 }
             }
         }
@@ -2518,18 +2735,6 @@ const INPUT_BORDER_FOCUSED: Color = Color::rgb(0xb4, 0xbe, 0xfe);
 /// matches Textual's `$border-blurred` from the same theme: a muted
 /// blue-grey that recedes into the surface fill.
 const INPUT_BORDER_BLURRED: Color = Color::rgb(0x58, 0x5b, 0x70);
-
-/// Pick the colour a focused text input should outline itself with
-/// when the user *has* declared their own border style on the widget.
-/// We keep their declared shade as the default and only swap in a
-/// fallback accent if the slot is left at the renderer's neutral.
-fn node_focus_accent(_nodes: &FxHashMap<HostId, TuiNode>, _own_border_color: &Color) -> Color {
-    // Per-node accent resolution (caret_color / accent_color cascade)
-    // is a follow-up; for now we route every focused-frame repaint
-    // through the same Textual-default shade we use for the synthetic
-    // border, so user-declared and synthetic borders agree on focus.
-    INPUT_BORDER_FOCUSED
-}
 
 /// Which of Textual's four border-cell styles to apply.
 ///
