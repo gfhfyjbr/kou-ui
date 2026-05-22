@@ -209,7 +209,10 @@ fn is_interactive_tag(tag: ElementTag) -> bool {
 fn is_pressable_tag(tag: ElementTag, input_type: Option<&str>) -> bool {
     matches!(tag, ElementTag::Button)
         || (matches!(tag, ElementTag::Input)
-            && matches!(input_type, Some("checkbox" | "radio" | "submit" | "reset" | "button")))
+            && matches!(
+                input_type,
+                Some("checkbox" | "radio" | "submit" | "reset" | "button")
+            ))
 }
 
 pub struct TuiRenderer {
@@ -373,9 +376,7 @@ impl TuiRenderer {
         let (cols, rows) = terminal::size().unwrap_or((80, 24));
         let root_style = Style::flex_col()
             .width(cols as f32)
-            .height(rows as f32)
-            .justify_content(kou_style::JustifyContent::Center)
-            .align_items(kou_style::AlignItems::Center);
+            .height(rows as f32);
 
         let tnode = self
             .taffy
@@ -971,8 +972,7 @@ impl TuiRenderer {
                     // `scroll` computation — so the caret never collides
                     // with the clip's right edge. The clip still catches
                     // the degenerate `inner_w_cells == 1` corner case.
-                    let caret_col =
-                        inner_x as i32 + value_chars.saturating_sub(scroll) as i32;
+                    let caret_col = inner_x as i32 + value_chars.saturating_sub(scroll) as i32;
                     if let Some(cell) = buf.cell_mut(caret_col, text_y as i32) {
                         // The cursor cell shows the character currently
                         // under it (a space when we're sitting past the
@@ -1155,48 +1155,49 @@ impl TuiRenderer {
         //
         // Styles 2/3 emit the *reverse* SGR attribute so the terminal
         // byte-stream is faithful to Textual's output.
-        let paint = |buf: &mut TermBuffer, cx: i32, cy: i32, glyph: char, loc: BorderBg, fg: Color| {
-            if let Some(cell) = buf.cell_mut(cx, cy) {
-                match loc {
-                    BorderBg::Inner => {
-                        cell.ch = glyph;
-                        cell.fg = fg;
-                        cell.reverse = false;
-                    }
-                    BorderBg::Outer => {
-                        cell.ch = glyph;
-                        cell.fg = fg;
-                        if let Some(bg) = parent_bg {
-                            cell.bg = scale_alpha(bg, opacity);
+        let paint =
+            |buf: &mut TermBuffer, cx: i32, cy: i32, glyph: char, loc: BorderBg, fg: Color| {
+                if let Some(cell) = buf.cell_mut(cx, cy) {
+                    match loc {
+                        BorderBg::Inner => {
+                            cell.ch = glyph;
+                            cell.fg = fg;
+                            cell.reverse = false;
                         }
-                        cell.reverse = false;
-                    }
-                    BorderBg::CrossOuter => {
-                        // Textual: Style(color=outer.bg, bgcolor=inner.fg, reverse=True)
-                        // Rich pre-swaps fg/bg before emitting escape codes, so the
-                        // terminal receives fg=border_color, bg=parent_bg, reverse=ON.
-                        // Terminal then swaps again → block part=parent_bg (dark),
-                        // gap=border_color (bright). For ▊ this puts the bright
-                        // stripe on the RIGHT 1/4, making it visually thin.
-                        cell.ch = glyph;
-                        cell.fg = fg;
-                        if let Some(bg) = parent_bg {
-                            cell.bg = scale_alpha(bg, opacity);
+                        BorderBg::Outer => {
+                            cell.ch = glyph;
+                            cell.fg = fg;
+                            if let Some(bg) = parent_bg {
+                                cell.bg = scale_alpha(bg, opacity);
+                            }
+                            cell.reverse = false;
                         }
-                        cell.reverse = true;
-                    }
-                    BorderBg::CrossInner => {
-                        // Textual: Style(color=inner.bg, bgcolor=outer.fg, reverse=True)
-                        // Same Rich pre-swap: terminal gets fg=border_color,
-                        // bg=widget_bg, reverse=ON → block=widget_bg, gap=border_color.
-                        cell.ch = glyph;
-                        cell.fg = fg;
-                        // cell.bg stays as widget_bg (from fill_rect)
-                        cell.reverse = true;
+                        BorderBg::CrossOuter => {
+                            // Textual: Style(color=outer.bg, bgcolor=inner.fg, reverse=True)
+                            // Rich pre-swaps fg/bg before emitting escape codes, so the
+                            // terminal receives fg=border_color, bg=parent_bg, reverse=ON.
+                            // Terminal then swaps again → block part=parent_bg (dark),
+                            // gap=border_color (bright). For ▊ this puts the bright
+                            // stripe on the RIGHT 1/4, making it visually thin.
+                            cell.ch = glyph;
+                            cell.fg = fg;
+                            if let Some(bg) = parent_bg {
+                                cell.bg = scale_alpha(bg, opacity);
+                            }
+                            cell.reverse = true;
+                        }
+                        BorderBg::CrossInner => {
+                            // Textual: Style(color=inner.bg, bgcolor=outer.fg, reverse=True)
+                            // Same Rich pre-swap: terminal gets fg=border_color,
+                            // bg=widget_bg, reverse=ON → block=widget_bg, gap=border_color.
+                            cell.ch = glyph;
+                            cell.fg = fg;
+                            // cell.bg stays as widget_bg (from fill_rect)
+                            cell.reverse = true;
+                        }
                     }
                 }
-            }
-        };
+            };
 
         // Single-row strip (`hi == 1`) — fall back to the most relevant
         // horizontal side (top first, then bottom, then any vertical).
@@ -1272,14 +1273,7 @@ impl TuiRenderer {
         for y_off in 1..hi - 1 {
             let cy = yi + y_off;
             if left_visible {
-                paint(
-                    buf,
-                    xi,
-                    cy,
-                    left_glyphs[1][0],
-                    left_locs[1][0],
-                    left_fg,
-                );
+                paint(buf, xi, cy, left_glyphs[1][0], left_locs[1][0], left_fg);
             }
             if wi > 1 && right_visible {
                 paint(
@@ -3067,7 +3061,9 @@ where
     // Install the TUI host adapter so hooks (animation_frame_when,
     // timers, …) can ask the loop to wake them up next iteration.
     let host = crate::TuiHostRuntime::new();
-    reconciler.runtime().set_host_runtime(Box::new(host.clone()));
+    reconciler
+        .runtime()
+        .set_host_runtime(Box::new(host.clone()));
 
     reconciler.mount(component(app));
     reconciler.renderer_mut().paint()?;
