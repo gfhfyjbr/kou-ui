@@ -466,6 +466,27 @@ impl IntoElement for String {
     }
 }
 
+/// Render `Some(x)` as `x`, and `None` as nothing (an empty fragment).
+///
+/// Lets you write `.child(maybe_label())` where `maybe_label() -> Option<…>`
+/// without sprinkling `if let Some(_)` at every call site.
+impl<T: IntoElement> IntoElement for Option<T> {
+    fn into_element(self) -> Element {
+        match self {
+            Some(inner) => inner.into_element(),
+            None => Element::Fragment(Vec::new()),
+        }
+    }
+}
+
+/// `()` renders to nothing — convenient when a closure or branch needs to
+/// say "no element here" and the compiler infers a unit type.
+impl IntoElement for () {
+    fn into_element(self) -> Element {
+        Element::Fragment(Vec::new())
+    }
+}
+
 // ── Tag helpers ───────────────────────────────────────────────────────────
 
 macro_rules! define_tag_helpers {

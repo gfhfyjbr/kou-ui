@@ -192,3 +192,79 @@ fn attr_default_mode_matches_attrname_metadata() {
         PropMode::Auto
     ));
 }
+
+fn host_node_count(mutations: &[Mutation]) -> usize {
+    mutations
+        .iter()
+        .filter(|m| matches!(m, Mutation::CreateElement { .. } | Mutation::CreateText { .. }))
+        .count()
+}
+
+#[test]
+fn option_some_renders_inner_element() {
+    let label: Option<&str> = Some("hello");
+    let el = div().child(label).build();
+    let (_, mutations) = mount_and_capture(el);
+    let texts: Vec<String> = mutations
+        .iter()
+        .filter_map(|m| match m {
+            Mutation::CreateText { text, .. } => Some(text.clone()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(texts, vec!["hello".to_owned()]);
+}
+
+#[test]
+fn option_none_renders_nothing() {
+    // `div` itself = 1 host node; the `None` child must add zero.
+    let none_str: Option<&str> = None;
+    let el = div().child(none_str).build();
+    let (_, mutations) = mount_and_capture(el);
+    assert_eq!(
+        host_node_count(&mutations),
+        1,
+        "None should not create any host nodes, got {mutations:?}"
+    );
+}
+
+#[test]
+fn unit_renders_nothing() {
+    let el = div().child(()).build();
+    let (_, mutations) = mount_and_capture(el);
+    assert_eq!(
+        host_node_count(&mutations),
+        1,
+        "() should not create any host nodes, got {mutations:?}"
+    );
+}
+
+#[test]
+fn option_works_inside_children_iterator() {
+    // Mixed iterator: `Some("a")`, `None`, `Some("b")` — only "a" and "b"
+    // must show up as text nodes, with no extra host children.
+    let items: Vec<Option<&str>> = vec![Some("a"), None, Some("b")];
+    let el = div().children(items).build();
+    let (_, mutations) = mount_and_capture(el);
+    let texts: Vec<String> = mutations
+        .iter()
+        .filter_map(|m| match m {
+            Mutation::CreateText { text, .. } => Some(text.clone()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(texts, vec!["a".to_owned(), "b".to_owned()]);
+}
+
+#[test]
+fn option_of_builder_compiles_and_renders() {
+    // Make sure `Option<ElementBuilder<…>>` also works — the generic
+    // `T: IntoElement` blanket must cover builders too.
+    let maybe_child: Option<_> = Some(p().child(text("inside")));
+    let el = div().child(maybe_child).build();
+    let (_, mutations) = mount_and_capture(el);
+    let saw_p = mutations
+        .iter()
+        .any(|m| matches!(m, Mutation::CreateElement { tag: ElementTag::P, .. }));
+    assert!(saw_p, "expected <p> from Some(builder), got {mutations:?}");
+}
