@@ -21,7 +21,9 @@ use std::marker::PhantomData;
 use std::ops::Deref;
 use std::rc::Rc;
 
-use kou_core::{NodeRef, RuntimeHandle, ScopeId, with_active_hooks, with_active_render_data};
+use kou_core::{
+    Lane, NodeRef, RuntimeHandle, ScopeId, with_active_hooks, with_active_render_data, with_lane,
+};
 use kou_events::DomEvent;
 use kou_renderer::HostId;
 
@@ -477,12 +479,104 @@ where
 /// (DOMHighResTimeStamp, in milliseconds) of the frame.
 ///
 /// Phase 1.5 stub — full implementation plugs into the platform's
-/// `requestAnimationFrame` / `winit::ControlFlow` in Phase 4.5/6.
+/// `requestAnimationFrame` / `winit::ControlFlow` in Phase 4.5/6. Prefer
+/// [`use_animation_frame_when`] for the Phase-3 host adapter, which works
+/// on TUI today.
 pub fn use_animation_frame<F>(_cb: F)
 where
     F: Fn(f64) + 'static,
 {
     // TODO Phase 4.5/6: hook into platform requestAnimationFrame / winit.
+}
+
+// ── use_animation_frame_when ────────────────────────────────────────────────
+
+/// Shared state behind [`use_animation_frame_when`]: the wall-clock start
+/// of the current animation plus a monotonically-increasing version
+/// counter. Every render bumps the version; queued callbacks compare
+/// against the version snapshot they captured at arm time and bail out
+/// if they're stale.
+struct AnimFrameState {
+    start: Option<std::time::Instant>,
+    version: u64,
+}
+
+impl fmt::Debug for AnimFrameState {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("AnimFrameState")
+            .field("version", &self.version)
+            .field("running", &self.start.is_some())
+            .finish_non_exhaustive()
+    }
+}
+
+/// While `active` is `true`, fire `callback(elapsed_ms)` once per host
+/// animation frame.
+///
+/// `elapsed_ms` is measured from the moment `active` first became true —
+/// i.e. the start of the current animation run. As soon as `active`
+/// flips back to `false`, the frame loop stops and the elapsed counter
+/// resets, so the next `true` flip begins a fresh animation.
+///
+/// On TUI this drives every iteration of [`launch_with_options`] (~16 ms by
+/// default — see `LaunchOptions::poll_timeout`). On web / native it will
+/// route through `requestAnimationFrame` / `winit::ControlFlow` once those
+/// adapters land.
+///
+/// The callback typically calls a [`Setter::set`] / [`Setter::update`] to
+/// move some component state forward by one frame; that flips the scope
+/// dirty, the next loop iteration's `tick` re-renders, and — if `active`
+/// is still true — the next render re-arms the frame request.
+///
+/// **Why we don't deduplicate by an "is scheduled" flag**: dedup races
+/// with rapid state changes. If the previous animation's `active=false`
+/// render leaves a stale callback parked in the host queue, and *then*
+/// the user toggles the animation back on before that queue is drained,
+/// a dedup-aware hook would refuse to arm a fresh frame — the stale
+/// callback runs, bails out on the version mismatch, and nothing is
+/// left to drive the next render. Animation stalls. Instead, every
+/// render arms a new callback; stale ones cheaply skip via the version
+/// check, the latest one runs.
+pub fn use_animation_frame_when<F>(active: bool, callback: F)
+where
+    F: Fn(f64) + 'static,
+{
+    let state = use_ref(|| AnimFrameState {
+        start: None,
+        version: 0,
+    });
+    let (start_at, version, should_schedule) = {
+        let mut s = state.borrow_mut();
+        s.version = s.version.wrapping_add(1);
+        if active {
+            if s.start.is_none() {
+                s.start = Some(std::time::Instant::now());
+            }
+            (s.start.unwrap(), s.version, true)
+        } else {
+            s.start = None;
+            (std::time::Instant::now(), s.version, false)
+        }
+    };
+
+    if should_schedule {
+        let cb = Rc::new(callback);
+        let state_cell = state.clone();
+        let runtime = with_active_render_data(|_scope, runtime| runtime.clone());
+        runtime.request_host_callback(Box::new(move || {
+            // Stale-frame guard: skip if the hook re-rendered (version
+            // bumped) or the animation stopped (`start` cleared).
+            let still_alive = {
+                let s = state_cell.borrow();
+                s.version == version && s.start.is_some()
+            };
+            if !still_alive {
+                return;
+            }
+            let elapsed = start_at.elapsed().as_secs_f64() * 1000.0;
+            cb(elapsed);
+        }));
+    }
 }
 
 // ── DOM-flavored hooks ─────────────────────────────────────────────────────
@@ -560,4 +654,146 @@ pub fn use_controlled_input(
         }
     });
     (value, handler)
+}
+
+// ── use_transition ─────────────────────────────────────────────────────────
+
+/// Cloneable handle returned by [`use_transition`]: call it to enter a
+/// transition, passing the state-mutating closure that should run on the
+/// [`Lane::TRANSITION`] lane.
+///
+/// While the transition's renders are pending, [`use_transition`]'s `bool`
+/// reads `true`, so the component can show a "loading" affordance.
+pub struct StartTransition {
+    pending_in: Setter<bool>,
+    pending_out: Setter<bool>,
+}
+
+impl Clone for StartTransition {
+    fn clone(&self) -> Self {
+        Self {
+            pending_in: self.pending_in.clone(),
+            pending_out: self.pending_out.clone(),
+        }
+    }
+}
+
+impl fmt::Debug for StartTransition {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("StartTransition").finish_non_exhaustive()
+    }
+}
+
+impl StartTransition {
+    /// Run `body` immediately, but tag every state update it triggers with
+    /// [`Lane::TRANSITION`] so the reconciler can time-slice them.
+    ///
+    /// The component's `is_pending` flag flips to `true` on the spot (sync
+    /// lane) and back to `false` once the transition's own updates land —
+    /// the off-flip is itself enqueued on the transition lane, so it
+    /// processes strictly after every user-visible transition update.
+    pub fn run<F: FnOnce() + 'static>(&self, body: F) {
+        // The "on" flip is sync — the user sees the pending UI right away.
+        self.pending_in.set(true);
+        // Tag every setter call inside `body` with TRANSITION via the
+        // thread-local current-lane stack.
+        let setter_out = self.pending_out.clone();
+        with_lane(Lane::TRANSITION, move || {
+            body();
+            // Final transition-lane update: flips `pending` back off after
+            // the user's transition updates have been processed.
+            setter_out.set(false);
+        });
+    }
+}
+
+/// React's `useTransition`.
+///
+/// Returns `(is_pending, start)`. Calling `start.run(|| { … })` flips
+/// `is_pending` to `true`, runs the closure under [`Lane::TRANSITION`], and
+/// schedules `is_pending` back to `false` after the transition's renders
+/// complete.
+pub fn use_transition() -> (bool, StartTransition) {
+    let (is_pending, setter) = use_state(|| false);
+    let start = StartTransition {
+        pending_in: setter.clone(),
+        pending_out: setter,
+    };
+    (*is_pending, start)
+}
+
+// ── use_deferred_value ─────────────────────────────────────────────────────
+
+/// Snapshot kept in the deferred-value hook slot: the latest value we have
+/// committed to render under, plus the most recent input we observed.
+struct DeferredCell<T> {
+    /// Value we last published (== what `use_deferred_value` returns).
+    committed: T,
+    /// Most recent `value` argument we saw — used to detect changes without
+    /// requiring `PartialEq` on the deferred slot itself.
+    last_input: T,
+}
+
+impl<T: fmt::Debug> fmt::Debug for DeferredCell<T> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("DeferredCell")
+            .field("committed", &self.committed)
+            .field("last_input", &self.last_input)
+            .finish()
+    }
+}
+
+/// React's `useDeferredValue`.
+///
+/// Returns the previously-committed value while a *new* `value` is being
+/// caught up on the transition lane: the new value is enqueued as a
+/// transition-lane update, so urgent work (typing, clicks) keeps flowing
+/// while expensive subtrees driven by the deferred value are recomputed in
+/// the background.
+///
+/// When the transition lane drains, the next render of the owning component
+/// sees `last_input == committed` and the function simply returns the
+/// up-to-date value.
+pub fn use_deferred_value<T>(value: T) -> T
+where
+    T: Clone + PartialEq + 'static,
+{
+    let value_for_hook = value.clone();
+    let initial = Cell::new(Some(value.clone()));
+    let (committed, new_input, scope, hook_index, runtime) =
+        with_active_hooks(move |scope, hooks, runtime| {
+            let hook_index = hooks.cursor();
+            let cell = hooks.next::<DeferredCell<T>, _>(|| {
+                let v = initial
+                    .take()
+                    .expect("initial deferred value taken twice on first render");
+                DeferredCell {
+                    committed: v.clone(),
+                    last_input: v,
+                }
+            });
+            let new_input = cell.last_input != value_for_hook;
+            if new_input {
+                cell.last_input = value_for_hook;
+            }
+            (
+                cell.committed.clone(),
+                new_input,
+                scope,
+                hook_index,
+                runtime.clone(),
+            )
+        });
+
+    if new_input {
+        // Enqueue the catch-up under the TRANSITION lane: it runs after
+        // every blocking-lane update has been processed, leaving the
+        // deferred subtree on the latest value.
+        runtime.enqueue_update_with_lane(scope, hook_index, Lane::TRANSITION, move |slot| {
+            if let Some(cell) = slot.downcast_mut::<DeferredCell<T>>() {
+                cell.committed = value;
+            }
+        });
+    }
+    committed
 }

@@ -13,6 +13,10 @@ pub struct NoOpRenderer {
     pub root: HostId,
     pub mutations: Vec<Mutation>,
     pub events: VecDeque<DomEvent<HostId>>,
+    /// Every event the reconciler reported as "unhandled" (no listener
+    /// called `prevent_default`). Tests assert on this to verify the
+    /// renderer's default-action path runs only when expected.
+    pub unhandled_events: Vec<DomEvent<HostId>>,
 }
 
 impl NoOpRenderer {
@@ -43,5 +47,9 @@ impl Renderer for NoOpRenderer {
         while let Some(ev) = self.events.pop_front() {
             sink.push(ev);
         }
+    }
+
+    fn on_unhandled_event(&mut self, event: &DomEvent<HostId>) {
+        self.unhandled_events.push(event.clone());
     }
 }

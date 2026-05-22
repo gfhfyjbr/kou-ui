@@ -20,6 +20,7 @@ kou-renderer = { workspace = true }
 kou-events   = { workspace = true }
 kou-style    = { workspace = true }
 kou-hooks    = { workspace = true }
+kou-signals  = { workspace = true }
 
 kou-router = { workspace = true, optional = true }
 kou-tui    = { workspace = true, optional = true }

@@ -164,4 +164,14 @@ pub trait Renderer: 'static {
     fn supports_delegation(&self) -> bool {
         false
     }
+
+    /// Called by the reconciler **after** an event has finished bubbling
+    /// if no listener invoked `prevent_default()`. This is the renderer's
+    /// chance to apply the platform's "default action" — e.g. the TUI
+    /// uses it to quit on a bare `Escape` key once the app's listeners
+    /// have declined to handle it.
+    ///
+    /// Default: no-op. Web / native typically leave this alone because
+    /// their underlying platforms run defaults on their own.
+    fn on_unhandled_event(&mut self, _event: &DomEvent<HostId>) {}
 }

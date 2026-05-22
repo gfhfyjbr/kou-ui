@@ -18,12 +18,16 @@ pub use kou_core::{
     a, audio, dialog, fieldset, form, h1, h2, h3, h4, h5, h6, header, footer, iframe, img, label,
     legend, li, main_, nav, ol, option, p, progress, section, select, table, tbody, td, textarea,
     th, thead, tr, ul, video,
+    // Phase 3 — concurrent / scheduler.
+    Lane, SchedulerCallback, SchedulerRuntime, SyncRuntime, TransitionGuard, WorkBudget,
+    current_lane, with_lane,
 };
 pub use kou_events as events;
 pub use kou_renderer as renderer;
 pub use kou_style as style;
 
 pub use kou_hooks as hooks;
+pub use kou_signals as signals;
 
 #[cfg(feature = "router")]
 pub use kou_router as router;
@@ -55,6 +59,10 @@ pub mod prelude {
         option, p, section, select, table, tbody, td, textarea, th, thead, tr, ul,
     };
     pub use kou_hooks::{
-        Ref, Setter, State, use_context, use_effect, use_memo, use_ref, use_state,
+        Ref, Setter, StartTransition, State, use_animation_frame_when, use_context,
+        use_deferred_value, use_effect, use_memo, use_ref, use_state, use_transition,
     };
+    pub use kou_signals::{Computed, Signal, computed, use_signal};
+    // Scheduler primitives are surface-level enough to make the prelude.
+    pub use crate::{Lane, WorkBudget, current_lane, with_lane};
 }

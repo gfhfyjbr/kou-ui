@@ -1,9 +1,12 @@
-//! Synchronous reconciler — the Phase-1 MVP, on the road to Phase 2.
+//! Reconciler — fiber/host bridge for the synchronous (Phase 1/2) and the
+//! lane-aware concurrent (Phase 3) work loops.
 //!
-//! No double-buffering, no lanes: the reconciler mutates a single fiber tree
-//! in-place. On `mount`, the whole tree is created; on each `tick`, queued
-//! events are dispatched, state updates are applied, dirty scopes are
-//! re-rendered, and the diff is emitted as a fresh batch of [`Mutation`]s.
+//! On `mount`, the whole tree is created; on each [`tick`](Reconciler::tick),
+//! queued events are dispatched, blocking-lane updates are applied, the
+//! affected scopes are re-rendered and the diff is emitted as a batch of
+//! [`Mutation`]s. Concurrent lanes ([`Lane::TRANSITION`], [`Lane::IDLE`])
+//! are time-sliced through [`tick_concurrent`](Reconciler::tick_concurrent)
+//! against a [`WorkBudget`].
 //!
 //! Phase 2 splits the work across submodules:
 //! * [`mount`] — initial mount path,
@@ -29,6 +32,7 @@ use kou_renderer::{HostId, Mutation, ROOT_ID, Renderer};
 
 use crate::fiber::{FiberArena, FiberFlags, FiberId, FiberKind};
 use crate::runtime::RuntimeHandle;
+use crate::scheduler::{Lane, WorkBudget, with_lane};
 use crate::scope::ScopeId;
 
 /// Bridges a fiber arena with a concrete [`Renderer`].
@@ -114,26 +118,125 @@ where
         self.flush();
     }
 
-    /// Process queued events + pending updates and re-render dirty scopes.
-    /// Returns `true` if any work was done.
+    /// Process queued events + drain blocking lanes ([`Lane::BLOCKING`]) and
+    /// re-render every affected scope. Returns `true` if any work happened.
+    ///
+    /// Concurrent lanes ([`Lane::TRANSITION`], [`Lane::IDLE`]) are *not*
+    /// touched here — call [`tick_concurrent`](Self::tick_concurrent) for
+    /// those.
     pub fn tick(&mut self) -> bool {
+        // 1) drain queued host events: their handlers may call setters.
+        //    Sync work happens on `Lane::SYNC` for the duration of dispatch.
         let mut events: Vec<DomEvent<HostId>> = Vec::new();
         self.renderer.poll_events(&mut events);
         let had_events = !events.is_empty();
-        for event in events {
-            self.dispatch_event(event);
+        if had_events {
+            with_lane(Lane::SYNC, || {
+                for event in events {
+                    self.dispatch_event(event);
+                }
+            });
         }
 
+        // 2) apply queued updates whose lane is blocking
         let dirty = {
             let mut runtime = self.runtime.inner.borrow_mut();
-            runtime.drain_updates();
-            runtime.take_dirty()
+            runtime.drain_updates_for_lanes(Lane::BLOCKING);
+            runtime.take_dirty_for_lanes(Lane::BLOCKING)
         };
 
         let had_dirty = !dirty.is_empty();
+        self.rerender_scopes(dirty);
 
+        self.flush();
+        had_events || had_dirty
+    }
+
+    /// Drain concurrent lanes ([`Lane::TRANSITION`], [`Lane::IDLE`]) until
+    /// `budget` is exhausted or there is no concurrent work left. Returns
+    /// `true` if anything was rendered.
+    ///
+    /// Scopes that don't fit into the budget remain in the runtime's
+    /// `pending_lanes` map and will be picked up by the next call.
+    pub fn tick_concurrent(&mut self, budget: WorkBudget) -> bool {
+        if !self
+            .runtime
+            .inner
+            .borrow()
+            .has_concurrent_work()
+        {
+            return false;
+        }
+        with_lane(Lane::TRANSITION, || {
+            // Apply queued updates first so the upcoming re-renders see the
+            // freshest state.
+            self.runtime
+                .inner
+                .borrow_mut()
+                .drain_updates_for_lanes(Lane::CONCURRENT);
+
+            let mut did_work = false;
+            loop {
+                if budget.should_yield() {
+                    break;
+                }
+                let next = self.runtime.inner.borrow_mut().concurrent_queue.pop();
+                let Some(task) = next else {
+                    break;
+                };
+                // Clear any lingering pending bit for this scope under the
+                // concurrent mask so the dirty map stays consistent with
+                // what we just popped.
+                let _ = self
+                    .runtime
+                    .inner
+                    .borrow_mut()
+                    .take_dirty_for_lanes(Lane::CONCURRENT)
+                    .iter()
+                    .find(|(scope, _)| *scope == task.scope);
+                if let Some(fiber_id) = self.find_component_fiber(task.scope) {
+                    self.rerender_component(fiber_id);
+                    did_work = true;
+                }
+            }
+            self.flush();
+            did_work
+        })
+    }
+
+    /// Drain blocking-lane updates and re-render the affected scopes **without
+    /// touching the host event queue**. Use this when you've just run host
+    /// callbacks (animation frames, debounced timers, …) and need their
+    /// state updates committed before paint, but **don't want to re-poll
+    /// events** — that double-poll is what turns a 60 Hz host loop into a
+    /// 30 Hz one.
+    ///
+    /// Returns `true` if any scope was re-rendered.
+    pub fn flush_pending(&mut self) -> bool {
+        let dirty = {
+            let mut runtime = self.runtime.inner.borrow_mut();
+            runtime.drain_updates_for_lanes(Lane::BLOCKING);
+            runtime.take_dirty_for_lanes(Lane::BLOCKING)
+        };
+        let had_dirty = !dirty.is_empty();
+        self.rerender_scopes(dirty);
+        self.flush();
+        had_dirty
+    }
+
+    /// `true` if any scope is waiting on a blocking lane re-render.
+    pub fn has_blocking_work(&self) -> bool {
+        self.runtime.inner.borrow().has_blocking_work()
+    }
+
+    /// `true` if any scope has concurrent work queued.
+    pub fn has_concurrent_work(&self) -> bool {
+        self.runtime.inner.borrow().has_concurrent_work()
+    }
+
+    fn rerender_scopes(&mut self, dirty: Vec<(ScopeId, Lane)>) {
         let mut visited: rustc_hash::FxHashSet<ScopeId> = rustc_hash::FxHashSet::default();
-        for scope in dirty {
+        for (scope, _lane) in dirty {
             if !visited.insert(scope) {
                 continue;
             }
@@ -141,9 +244,6 @@ where
                 self.rerender_component(fiber_id);
             }
         }
-
-        self.flush();
-        had_events || had_dirty
     }
 
     pub(crate) fn link_children(&mut self, parent: FiberId, children: &[FiberId]) {
@@ -216,15 +316,28 @@ where
             Some(id) => id,
             None if target == ROOT_ID => match self.outermost_host_fiber() {
                 Some(id) => id,
-                None => return,
+                None => {
+                    // Even with no fiber, give the renderer a chance to
+                    // apply its default action — that's how a bare Esc
+                    // can close the app before the tree is mounted.
+                    self.renderer.on_unhandled_event(&event);
+                    return;
+                }
             },
-            None => return,
+            None => {
+                self.renderer.on_unhandled_event(&event);
+                return;
+            }
         };
         let kind = event.kind();
 
-        // bubble up: invoke matching listeners on this fiber and its ancestors
+        // bubble up: invoke matching listeners on this fiber and its
+        // ancestors. Stop early if `stop_propagation()` was called.
         let mut current = Some(fiber_id);
         while let Some(id) = current {
+            if event.meta().propagation_stopped.get() {
+                break;
+            }
             if let FiberKind::Host { listeners, .. } = &self.arena[id].kind {
                 let callbacks: Vec<_> = listeners
                     .iter()
@@ -233,9 +346,18 @@ where
                     .collect();
                 for callback in callbacks {
                     callback(&event);
+                    if event.meta().propagation_stopped.get() {
+                        break;
+                    }
                 }
             }
             current = self.arena[id].parent;
+        }
+
+        // No listener claimed the event — let the renderer run its
+        // platform default (Esc → quit on TUI, scroll on web, …).
+        if !event.meta().default_prevented.get() {
+            self.renderer.on_unhandled_event(&event);
         }
     }
 

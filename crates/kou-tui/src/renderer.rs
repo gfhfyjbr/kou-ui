@@ -46,6 +46,14 @@ pub struct LaunchOptions {
     pub enable_mouse: bool,
     /// Use the alternate screen buffer.
     pub alternate_screen: bool,
+    /// Maximum wall-clock time spent draining concurrent
+    /// ([`kou_core::Lane::TRANSITION`] / [`kou_core::Lane::IDLE`]) lanes
+    /// per loop iteration before yielding control back to the event poll.
+    ///
+    /// Lower values keep input latency smaller at the cost of more loop
+    /// turns; higher values let transitions finish sooner but may briefly
+    /// stall on heavy renders. Default: 5 ms.
+    pub concurrent_budget: Duration,
 }
 
 impl Default for LaunchOptions {
@@ -54,6 +62,7 @@ impl Default for LaunchOptions {
             poll_timeout: Duration::from_millis(16),
             enable_mouse: true,
             alternate_screen: true,
+            concurrent_budget: Duration::from_millis(5),
         }
     }
 }
@@ -234,6 +243,19 @@ pub struct TuiRenderer {
     focusable: Vec<HostId>,
     focus_chain_dirty: bool,
 
+    /// Wall-clock at the end of the most recent `paint()`. Drives frame
+    /// pacing: the next `poll_events` only blocks long enough to bring
+    /// the total frame duration up to `options.poll_timeout`. Without
+    /// this, animation frames cost `poll_timeout + work_time` ≈ 19 ms,
+    /// capping the visible rate at ~52 fps even though the host loop
+    /// is fast enough for the full 60.
+    last_paint: Option<std::time::Instant>,
+
+    /// Frame-pacing gate: set to `true` by the host loop when an
+    /// animation callback is in flight. Off ⇒ the next poll uses the
+    /// full `poll_timeout` so idle frames don't spin the CPU.
+    paced_frame_pending: bool,
+
     options: LaunchOptions,
     stdout: Stdout,
 }
@@ -285,9 +307,46 @@ impl TuiRenderer {
             auto_scroll: FxHashMap::default(),
             focusable: Vec::new(),
             focus_chain_dirty: true,
+            last_paint: None,
+            paced_frame_pending: false,
             options,
             stdout,
         })
+    }
+
+    /// Tell the renderer "I expect a frame within `poll_timeout` — keep
+    /// the poll short". The host loop calls this right before
+    /// `Reconciler::tick` whenever there's an animation callback in
+    /// flight; the next `poll_events` then deducts the time already
+    /// spent in this loop iteration from the poll timeout, so the
+    /// total iteration sticks to the configured frame interval.
+    ///
+    /// The flag clears itself in `paint()` — once a frame is drawn,
+    /// the host loop is free to decide whether the *next* iteration
+    /// still needs pacing.
+    pub fn set_paced_frame_pending(&mut self, pending: bool) {
+        self.paced_frame_pending = pending;
+    }
+
+    /// How long the next `poll_events` should block.
+    ///
+    /// During an animation we deduct the time already spent in the
+    /// current loop iteration so the *total* frame duration stays
+    /// close to `options.poll_timeout`. Without that, animation work
+    /// piles on top of the poll wait and a 16 ms target degrades to
+    /// ~19 ms (~52 fps) even though the host loop is plenty fast.
+    ///
+    /// Outside an animation (`paced_frame_pending == false`) we
+    /// return the full poll timeout — otherwise idle frames would
+    /// busy-spin once `last_paint` slipped into the distant past.
+    pub fn next_poll_timeout(&self) -> Duration {
+        if !self.paced_frame_pending {
+            return self.options.poll_timeout;
+        }
+        match self.last_paint {
+            Some(last) => self.options.poll_timeout.saturating_sub(last.elapsed()),
+            None => self.options.poll_timeout,
+        }
     }
 
     pub fn shutdown(&mut self) -> Result<(), LaunchError> {
@@ -378,6 +437,9 @@ impl TuiRenderer {
         self.last_frame = Some(frame);
         self.dirty = false;
         self.needs_full_repaint = false;
+        // Stamp the frame-pacing anchor so the next `poll_events` knows
+        // how much budget is left before the 16-ms target elapses.
+        self.last_paint = Some(std::time::Instant::now());
         Ok(())
     }
 
@@ -1521,13 +1583,21 @@ impl TuiRenderer {
     }
 
     fn translate_key(&mut self, ke: cev::KeyEvent) {
-        // Ctrl-C / Ctrl-Q / Esc → quit
+        // Ctrl-C / Ctrl-Q stay hard-wired global escape hatches — they
+        // bypass the event pipeline entirely so a misbehaving component
+        // can never trap the user.
         if matches!(ke.code, cev::KeyCode::Char('c' | 'q') if ke.modifiers.contains(cev::KeyModifiers::CONTROL))
-            || matches!(ke.code, cev::KeyCode::Esc)
         {
             self.should_quit = true;
             return;
         }
+        // Bare `Esc` used to quit unconditionally. Now we push it through
+        // the regular event pipeline so app-level listeners (e.g. a
+        // modal's "close on Esc" handler) can intercept it and call
+        // `event.prevent_default()`. If nobody handles it, the
+        // `on_unhandled_event` impl below flips `should_quit` and we
+        // exit on the next loop iteration — same observable behaviour
+        // as before, just delegatable.
 
         let kou_kind = match ke.kind {
             cev::KeyEventKind::Press | cev::KeyEventKind::Repeat => KeyKind::Down,
@@ -1789,7 +1859,11 @@ impl Renderer for TuiRenderer {
     }
 
     fn poll_events(&mut self, sink: &mut dyn EventSink) {
-        if cev::poll(self.options.poll_timeout).unwrap_or(false) {
+        // Frame pacing: only block long enough to keep the loop on a
+        // 60 Hz cadence (or whatever `poll_timeout` says). See
+        // `next_poll_timeout` for the rationale.
+        let timeout = self.next_poll_timeout();
+        if cev::poll(timeout).unwrap_or(false) {
             while let Ok(true) = cev::poll(Duration::from_millis(0)) {
                 match cev::read() {
                     Ok(cev::Event::Mouse(me)) => self.translate_mouse(me),
@@ -1862,6 +1936,23 @@ impl Renderer for TuiRenderer {
 
     fn supports_delegation(&self) -> bool {
         false
+    }
+
+    /// Default action for an event nobody else handled.
+    ///
+    /// Today we only act on a bare `Escape` keydown — that's the TUI's
+    /// "soft quit": any component that wants to keep the app alive on
+    /// Esc (e.g. an open modal) can intercept the keyboard event,
+    /// inspect `ev.key == Key::Escape`, do its own thing and call
+    /// `event.prevent_default()`. If nobody calls `prevent_default`,
+    /// the app exits.
+    fn on_unhandled_event(&mut self, event: &DomEvent<HostId>) {
+        if let DomEvent::Keyboard(ke) = event
+            && ke.kind == KeyKind::Down
+            && matches!(ke.key, Key::Escape)
+        {
+            self.should_quit = true;
+        }
     }
 }
 
@@ -2969,13 +3060,63 @@ where
     F: Fn() -> Element + Copy + 'static,
 {
     install_panic_hook(&options);
+    let concurrent_budget = options.concurrent_budget;
     let renderer = TuiRenderer::new(options)?;
     let mut reconciler = Reconciler::new(renderer);
+
+    // Install the TUI host adapter so hooks (animation_frame_when,
+    // timers, …) can ask the loop to wake them up next iteration.
+    let host = crate::TuiHostRuntime::new();
+    reconciler.runtime().set_host_runtime(Box::new(host.clone()));
+
     reconciler.mount(component(app));
     reconciler.renderer_mut().paint()?;
 
     loop {
+        // 0) Frame-pacing gate: while an animation callback is queued,
+        //    instruct the renderer to shorten its next poll by the
+        //    time already spent in this iteration. Lets a 60 Hz
+        //    animation stay at 60 Hz instead of slipping to ~52 by
+        //    paying full `poll_timeout` + work_time per frame.
+        reconciler
+            .renderer_mut()
+            .set_paced_frame_pending(host.has_pending());
+
+        // 1) Synchronous tick: drain queued host events + blocking lanes
+        //    (SYNC / INPUT_CONTINUOUS / DEFAULT / RETRY). This always runs
+        //    every loop turn so user input has the smallest possible
+        //    latency.
         reconciler.tick();
+
+        // 2) Concurrent slice: drain TRANSITION / IDLE lanes within
+        //    `concurrent_budget`. Anything that doesn't fit gets retried
+        //    on the next loop turn, after the next `tick` polls events
+        //    again — that's how a long transition can be preempted by
+        //    fresh input.
+        if reconciler.has_concurrent_work() {
+            let budget = kou_core::WorkBudget::for_duration(concurrent_budget);
+            reconciler.tick_concurrent(budget);
+        }
+
+        // 3) Drain queued host callbacks (animation frames, debounced
+        //    timers, …). A callback typically calls a setter, which marks
+        //    a scope dirty.
+        //
+        //    We then call `flush_pending` — **not** `tick` — to apply
+        //    those dirty updates before paint. `tick` would re-enter
+        //    `poll_events`, blocking for another full `poll_timeout`;
+        //    that turns a 60 Hz animation into a 30 Hz one because each
+        //    frame would wait the poll twice. `flush_pending` reuses the
+        //    same poll cycle.
+        let callbacks = host.drain();
+        let callbacks_ran = !callbacks.is_empty();
+        for cb in callbacks {
+            cb();
+        }
+        if callbacks_ran {
+            reconciler.flush_pending();
+        }
+
         if reconciler.renderer().should_quit() {
             break;
         }

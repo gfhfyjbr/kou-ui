@@ -12,8 +12,10 @@
 
 pub mod font;
 mod renderer;
+mod scheduler;
 
 pub use renderer::{LaunchError, LaunchOptions, TuiRenderer, launch, launch_with_options};
+pub use scheduler::TuiHostRuntime;
 
 pub use kou_renderer::HostId;
 

@@ -16,6 +16,7 @@ mod noop;
 mod reconciler;
 mod runtime;
 mod scope;
+pub mod scheduler;
 
 pub use aria::{
     AriaAttributes, AriaAutocomplete, AriaCurrent, AriaHasPopup, AriaInvalid, AriaLive,
@@ -69,8 +70,13 @@ pub use node_ref::NodeRef;
 pub use noop::NoOpRenderer;
 pub use reconciler::Reconciler;
 pub use runtime::{
-    ActiveRender, ContextEntry, PendingUpdate, Runtime, RuntimeHandle, UpdateFn, panic_message,
-    with_active_hooks, with_active_render, with_active_render_data,
+    ActiveRender, ContextEntry, PendingUpdate, Runtime, RuntimeHandle, UpdateFn,
+    current_render_runtime, current_render_scope, panic_message, with_active_hooks,
+    with_active_render, with_active_render_data,
+};
+pub use scheduler::{
+    Lane, SchedulerCallback, SchedulerRuntime, SyncRuntime, TransitionGuard, WorkBudget,
+    current_lane, with_lane,
 };
 pub use scope::{HookSlot, HookStorage, ScopeId, ScopeState};
 

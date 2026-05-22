@@ -8,4 +8,11 @@ publish.workspace = true
 description = "Fine-grained reactive primitives (opt-in). Phase 3."
 
 [dependencies]
-kou-core = { workspace = true }
+kou-core   = { workspace = true }
+
+rustc-hash = { workspace = true }
+
+[dev-dependencies]
+kou-renderer = { workspace = true }
+kou-events   = { workspace = true }
+kou-style    = { workspace = true }

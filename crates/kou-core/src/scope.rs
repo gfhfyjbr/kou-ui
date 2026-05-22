@@ -134,11 +134,14 @@ impl HookStorage {
 }
 
 /// State for one mounted component instance.
+///
+/// "Dirty" status lives in [`Runtime::pending_lanes`](crate::Runtime) — a
+/// scope is dirty iff it has a non-empty entry there. Keeping the lane
+/// bookkeeping out of `ScopeState` lets the scheduler reason about the whole
+/// dirty set in one borrow.
 #[derive(Debug, Default)]
 pub struct ScopeState {
     pub hooks: HookStorage,
-    /// True if this scope has pending state updates that require a re-render.
-    pub dirty: bool,
     /// Context provider fibers that this scope is currently subscribed to.
     /// Refreshed before every render of the owning component.
     pub subscribed_providers: FxHashSet<FiberId>,
