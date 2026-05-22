@@ -15,10 +15,90 @@ use std::rc::Rc;
 
 use kou_events::{DomEvent, EventKind};
 use kou_renderer::{AttrName, AttrValue, ElementTag, HostId, ListenerOptions, PropMode};
-use kou_style::Style;
+use kou_style::{AlignContent, AlignItems, BorderStyle, Color, Dimension, JustifyContent, Style};
 
 use crate::element::{Element, EventHandler, HostElement, PortalTarget};
 use crate::node_ref::NodeRef;
+
+// ── User-agent default styles ─────────────────────────────────────────────
+//
+// Form controls (`button`, `input`, checkbox-flavoured `input`) ship with
+// the bevelled Textual-inspired palette so a bare `button()` / `input()`
+// reads as a real widget without the caller wiring colours by hand. The
+// chained `.style(...)` call still wins — these are the *initial* values
+// the builder seeds, not a merged cascade.
+//
+// Palette mirrors the smoke-test example so existing visuals don't drift:
+// dark surface + lighter top edge / darker bottom edge for a faux 3-D
+// "raised key" affordance.
+const FORM_FIELD_BG: Color = Color::rgb(40, 40, 55);
+const FORM_FIELD_BORDER: Color = Color::rgb(70, 75, 95);
+const BUTTON_BG: Color = Color::rgb(60, 140, 80);
+const BUTTON_BORDER_TOP: Color = Color::rgb(110, 200, 135);
+const BUTTON_BORDER_BOTTOM: Color = Color::rgb(30, 80, 45);
+const CHECKBOX_BG: Color = Color::rgb(60, 95, 145);
+const CHECKBOX_BORDER_TOP: Color = Color::rgb(110, 150, 200);
+const CHECKBOX_BORDER_BOTTOM: Color = Color::rgb(25, 55, 95);
+
+/// User-agent default [`Style`] for a tag. Returns `Style::default()` for
+/// tags without a built-in look — the caller's `.style(...)` chain takes
+/// over from there.
+fn default_style_for_tag(tag: ElementTag) -> Style {
+    match tag {
+        ElementTag::Button => default_button_style(),
+        ElementTag::Input => default_input_style(),
+        _ => Style::default(),
+    }
+}
+
+/// Submit-button look from the form example: green fill with a bevelled
+/// `Hkey` border (lighter top, darker bottom) plus centred contents.
+fn default_button_style() -> Style {
+    Style::flex_row()
+        .background(BUTTON_BG)
+        .color(Color::WHITE)
+        .border_width(1)
+        .border_style(BorderStyle::Hkey)
+        .border_top_color(BUTTON_BORDER_TOP)
+        .border_bottom_color(BUTTON_BORDER_BOTTOM)
+        .justify_content(JustifyContent::Center)
+        .align_items(AlignItems::Center)
+}
+
+/// Text-input look from the form example: vertical room for the framed
+/// row, centred padding, `Tab`-style border around a muted fill.
+fn default_input_style() -> Style {
+    Style::flex_row()
+        .min_height(Dimension::Length(3.0))
+        .padding_x(2)
+        .padding_y(2)
+        .padding_bottom(3)
+        .align_content(AlignContent::Center)
+        .background(FORM_FIELD_BG)
+        .color(Color::WHITE)
+        .border_style(BorderStyle::Tab)
+        .justify_content(JustifyContent::Center)
+        .border_color(FORM_FIELD_BORDER)
+}
+
+/// Checkbox / radio swatch: blue fill, bevelled `Hkey` rim, glyph
+/// centred. The minimum size keeps room for the 3-cell `[x]` / `( )`
+/// glyph drawn by the renderer plus the half-block top/bottom border
+/// rows — without it taffy would collapse the empty `<input>` to
+/// zero and the glyph wouldn't show.
+fn default_checkbox_style() -> Style {
+    Style::flex_row()
+        .min_width(Dimension::Length(5.0))
+        .min_height(Dimension::Length(3.0))
+        .background(CHECKBOX_BG)
+        .color(Color::WHITE)
+        .border_width(1)
+        .border_style(BorderStyle::Hkey)
+        .border_top_color(CHECKBOX_BORDER_TOP)
+        .border_bottom_color(CHECKBOX_BORDER_BOTTOM)
+        .justify_content(JustifyContent::Center)
+        .align_items(AlignItems::Center)
+}
 
 // ── ZST tag-types ─────────────────────────────────────────────────────────
 
@@ -94,12 +174,18 @@ impl<T: ElementType> std::fmt::Debug for ElementBuilder<T> {
 impl<T: ElementType> ElementBuilder<T> {
     /// Construct a builder for `tag`. The runtime tag is decoupled from
     /// the type parameter — `define_tag_helpers!` keeps them paired.
+    ///
+    /// Form controls (`button`, `input`) start out with a user-agent
+    /// default look (see [`default_style_for_tag`]). The chained
+    /// `.style(...)` call still replaces the whole [`Style`], so callers
+    /// keep full control — the default only kicks in when nothing else
+    /// touches `.style`.
     pub fn new(tag: ElementTag) -> Self {
         Self {
             inner: HostElement {
                 tag,
                 namespace: None,
-                style: Style::default(),
+                style: default_style_for_tag(tag),
                 attrs: Vec::new(),
                 listeners: Vec::new(),
                 children: Vec::new(),
@@ -661,8 +747,14 @@ pub fn custom(tag_name: &'static str) -> ElementBuilder<CustomElementType> {
 impl ElementBuilder<InputElementType> {
     // Common attrs (kept inline so `.placeholder()` etc work on inputs
     // without further imports).
+    //
+    // `AttrName::Type` (not `attr_raw("type", …)`) is critical — the
+    // TUI renderer reads the type discriminator off the typed slot to
+    // pick the right `draw_input_decor` branch (checkbox / radio /
+    // text). Routing through the untyped `Custom("type")` slot would
+    // silently fall through to the text-input path.
     pub fn input_type(self, t: impl Into<String>) -> Self {
-        self.attr_raw("type", AttrValue::from(t.into()))
+        self.attr(AttrName::Type, AttrValue::from(t.into()))
     }
     pub fn text(self) -> Self {
         self.input_type("text")
@@ -709,10 +801,17 @@ impl ElementBuilder<InputElementType> {
     pub fn range(self) -> Self {
         self.input_type("range")
     }
-    pub fn checkbox(self) -> Self {
+    /// Switch the input to `type="checkbox"` and seed it with the
+    /// user-agent checkbox look. Chain `.style(...)` afterwards to
+    /// override.
+    pub fn checkbox(mut self) -> Self {
+        self.inner.style = default_checkbox_style();
         self.input_type("checkbox")
     }
-    pub fn radio(self) -> Self {
+    /// Switch the input to `type="radio"` and reuse the checkbox swatch
+    /// look — both controls share the same bevelled rim in the TUI.
+    pub fn radio(mut self) -> Self {
+        self.inner.style = default_checkbox_style();
         self.input_type("radio")
     }
     pub fn hidden_input(self) -> Self {
