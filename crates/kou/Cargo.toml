@@ -8,10 +8,11 @@ publish.workspace = true
 description = "kou: React-like UI framework for Rust. Facade crate."
 
 [features]
-default = ["tui"]
+default = ["tui", "router"]
 tui    = ["dep:kou-tui"]
 web    = ["dep:kou-web"]
 native = ["dep:kou-native"]
+router = ["dep:kou-router"]
 
 [dependencies]
 kou-core     = { workspace = true }
@@ -20,6 +21,7 @@ kou-events   = { workspace = true }
 kou-style    = { workspace = true }
 kou-hooks    = { workspace = true }
 
+kou-router = { workspace = true, optional = true }
 kou-tui    = { workspace = true, optional = true }
 kou-web    = { workspace = true, optional = true }
 kou-native = { workspace = true, optional = true }

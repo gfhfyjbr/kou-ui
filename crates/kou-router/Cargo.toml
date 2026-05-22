@@ -1,0 +1,17 @@
+[package]
+name = "kou-router"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "Client-side router for kou: routes, params, history, links."
+
+[dependencies]
+kou-core     = { workspace = true }
+kou-events   = { workspace = true }
+kou-renderer = { workspace = true }
+kou-style    = { workspace = true }
+kou-hooks    = { workspace = true }
+
+rustc-hash = { workspace = true }

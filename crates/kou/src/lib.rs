@@ -25,6 +25,9 @@ pub use kou_style as style;
 
 pub use kou_hooks as hooks;
 
+#[cfg(feature = "router")]
+pub use kou_router as router;
+
 #[cfg(feature = "tui")]
 pub use kou_tui as tui;
 
