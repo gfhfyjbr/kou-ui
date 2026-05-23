@@ -7,5 +7,5 @@ license.workspace = true
 publish.workspace = true
 
 [dependencies]
-kou       = { workspace = true, features = ["tui"] }
+kou-ui    = { workspace = true, features = ["tui"] }
 kou-video = { workspace = true, features = ["gif", "ffmpeg"] }

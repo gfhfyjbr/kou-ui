@@ -14,7 +14,7 @@ members = [
     "crates/kou-web",
     "crates/kou-native",
     "crates/kou-video",
-    "crates/kou",
+    "crates/kou-ui",
     "examples/counter",
     "examples/todo",
     "examples/form",
@@ -46,7 +46,7 @@ kou-tui      = { path = "crates/kou-tui" }
 kou-web      = { path = "crates/kou-web" }
 kou-native   = { path = "crates/kou-native" }
 kou-video    = { path = "crates/kou-video" }
-kou          = { path = "crates/kou" }
+kou-ui       = { path = "crates/kou-ui" }
 
 # Third-party
 slotmap    = "1.0"

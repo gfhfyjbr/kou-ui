@@ -5,7 +5,7 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 publish.workspace = true
-description = "Unified event payload types for kou (works on TUI/Web/Native)."
+description = "Unified event payload types for kou-ui (works on TUI/Web/Native)."
 
 [dependencies]
 bitflags = { workspace = true }

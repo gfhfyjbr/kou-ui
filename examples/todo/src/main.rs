@@ -21,9 +21,9 @@
 //! * Mouse click on `✕` — remove that row
 //! * `+` toolbar button — add new task
 
-use kou::events::{DomEvent, Key};
-use kou::prelude::*;
-use kou::style::{AlignItems, Dimension, FontWeight, JustifyContent, Overflow};
+use kou_ui::events::{DomEvent, Key};
+use kou_ui::prelude::*;
+use kou_ui::style::{AlignItems, Dimension, FontWeight, JustifyContent, Overflow};
 
 const TITLE_FONT: f32 = 8.0;
 const HEADER_BG: Color = Color::rgb(80, 30, 80);
@@ -170,7 +170,7 @@ fn app() -> Element {
     const FOOTER_HEIGHT: f32 = 3.0;
     const BODY_PADDING: f32 = 2.0;
 
-    let (_, terminal_rows) = kou::tui::terminal_size();
+    let (_, terminal_rows) = kou_ui::tui::terminal_size();
     let body_inner_height =
         (terminal_rows as f32 - HEADER_HEIGHT - FOOTER_HEIGHT - BODY_PADDING).max(0.0);
     // `content_height` includes a trailing gap so the last row sits a
@@ -368,6 +368,6 @@ fn app() -> Element {
 }
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
-    kou::tui::launch(app)?;
+    kou_ui::tui::launch(app)?;
     Ok(())
 }

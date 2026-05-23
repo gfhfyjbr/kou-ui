@@ -1,6 +1,6 @@
 //! # kou-video
 //!
-//! ASCII-video component for the `kou` UI framework.
+//! ASCII-video component for the `kou-ui` framework.
 //!
 //! Plays animated frames in a terminal through three render modes:
 //! crisp coloured **half-blocks**, classic monochrome **ASCII**, or
@@ -12,7 +12,7 @@
 //! ## Quick start
 //!
 //! ```no_run
-//! use kou::prelude::*;
+//! use kou_ui::prelude::*;
 //! use kou_video::{ascii_video, use_video, GifSource, RenderMode};
 //!
 //! fn app() -> Element {
@@ -27,7 +27,7 @@
 //! }
 //!
 //! fn main() {
-//!     kou::tui::launch(app).unwrap();
+//!     kou_ui::tui::launch(app).unwrap();
 //! }
 //! ```
 //!

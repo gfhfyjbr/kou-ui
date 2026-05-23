@@ -11,10 +11,10 @@
 //! on the submit / checkbox darkens the fill and flips the top/bottom
 //! bevel so the rim looks recessed; releasing restores the raised look.
 
-use kou::events::{DomEvent, EventKind, Key};
-use kou::hooks::use_controlled_input;
-use kou::prelude::*;
-use kou::style::AlignItems;
+use kou_ui::events::{DomEvent, EventKind, Key};
+use kou_ui::hooks::use_controlled_input;
+use kou_ui::prelude::*;
+use kou_ui::style::AlignItems;
 
 const APP_BG: Color = Color::rgb(20, 20, 30);
 
@@ -116,6 +116,6 @@ fn form_app() -> Element {
 }
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
-    kou::tui::launch(form_app)?;
+    kou_ui::tui::launch(form_app)?;
     Ok(())
 }

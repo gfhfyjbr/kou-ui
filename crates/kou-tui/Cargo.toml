@@ -5,7 +5,7 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 publish.workspace = true
-description = "Terminal renderer for kou (crossterm)."
+description = "Terminal renderer for kou-ui (crossterm)."
 
 [dependencies]
 kou-core     = { workspace = true }

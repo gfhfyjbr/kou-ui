@@ -1,5 +1,5 @@
-use kou::prelude::*;
-use kou::style::{AlignItems, JustifyContent};
+use kou_ui::prelude::*;
+use kou_ui::style::{AlignItems, JustifyContent};
 
 const FONT_SIZE: f32 = 8.0;
 
@@ -52,6 +52,6 @@ fn counter() -> Element {
 }
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
-    kou::tui::launch(counter)?;
+    kou_ui::tui::launch(counter)?;
     Ok(())
 }

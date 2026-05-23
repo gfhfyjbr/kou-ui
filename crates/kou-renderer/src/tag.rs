@@ -177,7 +177,7 @@ pub enum ElementTag {
     Comment,
     Placeholder,
 
-    // ── SVG subset (full registry lives in `kou::svg`) ─────────────────
+    // ── SVG subset (full registry lives in `kou_ui::svg`) ──────────────
     SvgG,
     SvgPath,
     SvgCircle,

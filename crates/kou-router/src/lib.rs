@@ -1,4 +1,4 @@
-//! Client-side router for kou.
+//! Client-side router for kou-ui.
 //!
 //! The router owns a history cursor (defaults to in-memory; web / native
 //! backends slot in later via the [`History`] trait), matches the current
@@ -7,7 +7,7 @@
 //! ([`use_route`], [`use_params`], [`use_navigate`], …) read that context.
 //!
 //! ```ignore
-//! use kou::prelude::*;
+//! use kou_ui::prelude::*;
 //! use kou_router::{routes, link, use_params, Router};
 //!
 //! fn home() -> Element {

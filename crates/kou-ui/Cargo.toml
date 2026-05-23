@@ -1,11 +1,11 @@
 [package]
-name = "kou"
+name = "kou-ui"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 publish.workspace = true
-description = "kou: React-like UI framework for Rust. Facade crate."
+description = "kou-ui: React-like UI framework for Rust. Facade crate."
 
 [features]
 default = ["tui", "router"]

@@ -1,6 +1,6 @@
 # ascii_video
 
-Терминальный видео-плеер на `kou` + [`kou-video`](../../crates/kou-video).
+Терминальный видео-плеер на `kou-ui` + [`kou-video`](../../crates/kou-video).
 Декодирует кадры в RGBA и рендерит их в ячейки терминала: полу-блоками
 (`▀`, fg+bg на каждую ячейку), монохромным ASCII-градиентом или цветным
 ASCII. По умолчанию крутит процедурную HSV-плазму, чтобы пример работал
@@ -60,7 +60,7 @@ cargo run -p ascii_video --release -- examples/ascii_video/assets/demo.webm
 [`src/main.rs`](src/main.rs) — это и инструкция, и живой пример того,
 как собрать своего рода mini-app:
 
-- `kou::tui::launch(app)` поднимает TUI-хост на `crossterm`.
+- `kou_ui::tui::launch(app)` поднимает TUI-хост на `crossterm`.
 - `use_video(...)` мемоизирует декодер между рендерами — без него каждый
   ререндер пересоздавал бы декодер с нуля (заново парсил GIF, заново
   открывал FFmpeg-контекст).

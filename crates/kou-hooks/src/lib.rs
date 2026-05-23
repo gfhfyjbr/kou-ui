@@ -1,4 +1,4 @@
-//! Hooks for kou.
+//! Hooks for kou-ui.
 //!
 //! Hooks are plain functions that talk to the active component's hook tape
 //! via the runtime's thread-local handle. They must be called in the same
@@ -609,7 +609,7 @@ pub fn use_focus_within(_node_ref: &NodeRef) -> Ref<bool> {
 /// Current window / viewport size in logical pixels.
 ///
 /// Phase 1.5 stub — returns `(0, 0)`. The TUI renderer exposes
-/// `kou::tui::terminal_size()` today; future work routes it through this
+/// `kou_ui::tui::terminal_size()` today; future work routes it through this
 /// hook so resize triggers a re-render.
 pub fn use_window_size() -> Ref<(u32, u32)> {
     use_ref(|| (0u32, 0u32))

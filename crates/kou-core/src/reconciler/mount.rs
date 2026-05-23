@@ -352,7 +352,7 @@ where
                     _ => "<non-component fiber>",
                 };
                 let message = panic_message(&*payload);
-                eprintln!("kou: component `{debug_name}` panicked: {message}");
+                eprintln!("kou-ui: component `{debug_name}` panicked: {message}");
                 self.flag_and_bubble(fiber_id, FiberFlags::DID_ERROR);
                 Element::Fragment(Vec::new())
             }

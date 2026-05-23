@@ -1,4 +1,4 @@
-//! Typed style subset used by every kou renderer.
+//! Typed style subset used by every kou-ui renderer.
 //!
 //! Renderers translate `Style` to whatever the platform speaks
 //! (`taffy::Style` for layout, terminal colours for TUI, CSS for web).

@@ -1,8 +1,8 @@
-//! kou — React-like UI framework for Rust.
+//! kou-ui — React-like UI framework for Rust.
 //!
 //! This is the user-facing facade. Pick a renderer with a feature flag (the
-//! `tui` renderer is on by default), then call `kou::tui::launch(app)` (or the
-//! analogous entry point for your target).
+//! `tui` renderer is on by default), then call `kou_ui::tui::launch(app)` (or
+//! the analogous entry point for your target).
 
 #![deny(missing_debug_implementations)]
 
@@ -107,7 +107,7 @@ pub use kou_web as web;
 #[cfg(feature = "native")]
 pub use kou_native as native;
 
-/// One-stop shop for the common imports — bring it in with `use kou::prelude::*`.
+/// One-stop shop for the common imports — bring it in with `use kou_ui::prelude::*`.
 pub mod prelude {
     pub use crate::events::{DomEvent, EventKind, Key, KeyKind, Modifiers, MouseButton};
     pub use crate::style::{Color, Dimension, Style};

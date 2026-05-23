@@ -21,10 +21,10 @@
 
 use std::time::Duration;
 
-use kou::events::{DomEvent, Key, KeyKind};
-use kou::prelude::*;
-use kou::style::{AlignItems, AlignSelf, Dimension, JustifyContent};
-use kou::tui::LaunchOptions;
+use kou_ui::events::{DomEvent, Key, KeyKind};
+use kou_ui::prelude::*;
+use kou_ui::style::{AlignItems, AlignSelf, Dimension, JustifyContent};
+use kou_ui::tui::LaunchOptions;
 
 const PAGE_BG: Color = Color::rgb(20, 20, 30);
 const SURFACE: Color = Color::rgb(40, 40, 60);
@@ -297,7 +297,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     // terminal that can't keep up the extra frames are coalesced by
     // crossterm's stdout buffer. If `cargo run` feels CPU-heavy,
     // bump back to `LaunchOptions::default()` (16 ms / 60 Hz).
-    kou::tui::launch_with_options(
+    kou_ui::tui::launch_with_options(
         overlay_app,
         LaunchOptions {
             poll_timeout: Duration::from_millis(4),

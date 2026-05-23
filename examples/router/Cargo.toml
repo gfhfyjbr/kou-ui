@@ -11,4 +11,4 @@ name = "router"
 path = "src/main.rs"
 
 [dependencies]
-kou = { workspace = true, features = ["tui", "router"] }
+kou-ui = { workspace = true, features = ["tui", "router"] }

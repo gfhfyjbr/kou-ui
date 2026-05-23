@@ -1,4 +1,4 @@
-# kou-code — план разработки
+# kou-ui — план разработки
 
 > React-подобный UI-фреймворк на Rust с честной Fiber-архитектурой и
 > поддержкой множества рендереров (TUI, Web, Native) через единый API.
@@ -34,7 +34,7 @@
 ## 3. Структура workspace
 
 ```
-kou-code/
+kou-ui/
 ├── Cargo.toml                       # workspace root
 ├── PLAN.md                          # этот файл
 ├── crates/
@@ -49,7 +49,7 @@ kou-code/
 │   ├── kou-tui/                     # 📟 рендерер на crossterm + ratatui
 │   ├── kou-web/                     # (Фаза 4) рендерер на web-sys
 │   ├── kou-native/                  # (Фаза 6) рендерер на winit + vello + taffy
-│   └── kou/                         # 🎁 фасадный крейт (feature-flags)
+│   └── kou-ui/                      # 🎁 фасадный крейт (feature-flags)
 └── examples/
     ├── counter/                     # use_state + on_click
     ├── todo/                        # списки + keys + use_effect
@@ -59,7 +59,7 @@ kou-code/
 Зависимости между crate-ами (стрелка = "зависит от"):
 
 ```
-kou ──► kou-tui ──► kou-core ──► kou-renderer ──► kou-events ──► kou-style
+kou-ui ──► kou-tui ──► kou-core ──► kou-renderer ──► kou-events ──► kou-style
  │       kou-web                                                  kou-layout
  │       kou-native
  └────► kou-hooks ──► kou-core
@@ -311,7 +311,7 @@ absolute`), ищем самый глубокий узел, чей rect соде�
 ## 5. Дизайн API (то, что увидит пользователь)
 
 ```rust
-use kou::prelude::*;
+use kou_ui::prelude::*;
 
 fn counter() -> Element {
     let (count, set_count) = use_state(|| 0i32);
@@ -332,9 +332,9 @@ fn counter() -> Element {
 }
 
 fn main() {
-    #[cfg(feature = "tui")]    kou::tui::launch(counter);
-    #[cfg(feature = "web")]    kou::web::launch(counter);
-    #[cfg(feature = "native")] kou::native::launch(counter);
+    #[cfg(feature = "tui")]    kou_ui::tui::launch(counter);
+    #[cfg(feature = "web")]    kou_ui::web::launch(counter);
+    #[cfg(feature = "native")] kou_ui::native::launch(counter);
 }
 ```
 
@@ -355,7 +355,7 @@ fn Counter() -> Element {
 }
 ```
 
-## 6. Маппинг React → kou
+## 6. Маппинг React → kou-ui
 
 | React | kou-core | Файл |
 |---|---|---|
@@ -384,7 +384,7 @@ fn Counter() -> Element {
 
 ### Фаза 0 — Скелет проекта (1-2 дня)
 
-- [ ] Превратить `kou-code` в workspace, создать crate-ы из раздела 3
+- [ ] Превратить `kou-ui` в workspace, создать crate-ы из раздела 3
 - [ ] Базовые типы: `FiberId`, `ScopeId`, `HostNodeId`, `Element`, `Mutation<Id>`
 - [ ] `NoOpRenderer` для юнит-тестов ядра
 - [ ] CI: `cargo build`, `cargo test`, `cargo clippy -- -D warnings`

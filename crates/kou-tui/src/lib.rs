@@ -1,4 +1,4 @@
-//! TUI renderer for kou.
+//! TUI renderer for kou-ui.
 //!
 //! Owns the terminal, a `taffy` layout tree mirroring the host tree, and
 //! synthesizes [`DomEvent`]s from `crossterm` input.

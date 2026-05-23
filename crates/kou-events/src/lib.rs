@@ -1,4 +1,4 @@
-//! Unified event payload types for kou.
+//! Unified event payload types for kou-ui.
 //!
 //! Every renderer (TUI/Web/Native) synthesizes the same [`DomEvent`] variants
 //! from its native input, so `on_click` works identically on every host.

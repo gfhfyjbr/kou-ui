@@ -5,7 +5,7 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 publish.workspace = true
-description = "Web renderer for kou (web-sys + wasm-bindgen). Phase 4."
+description = "Web renderer for kou-ui (web-sys + wasm-bindgen). Phase 4."
 
 [dependencies]
 kou-core     = { workspace = true }

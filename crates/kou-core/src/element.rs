@@ -282,7 +282,7 @@ impl fmt::Debug for ContextElement {
 /// Construct a context provider element.
 ///
 /// ```ignore
-/// use kou::prelude::*;
+/// use kou_ui::prelude::*;
 /// provide(MyTheme::Dark, vec![Header().build(), Body().build()])
 /// ```
 pub fn provide<T>(value: T, children: Vec<Element>) -> Element

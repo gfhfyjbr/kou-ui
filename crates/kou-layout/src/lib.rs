@@ -152,7 +152,7 @@ fn overflow_to_taffy(o: Overflow) -> taffy::Overflow {
     }
 }
 
-/// Convert a kou `Style` to a `taffy::Style` for layout computation.
+/// Convert a kou-ui `Style` to a `taffy::Style` for layout computation.
 pub fn to_taffy(style: &Style) -> taffy::Style {
     let padding_rect = edges_dim_to_rect_lp(&style.padding);
     let margin_rect = edges_auto_to_rect_lpa(&style.margin);

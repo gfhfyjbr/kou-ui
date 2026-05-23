@@ -1,4 +1,4 @@
-//! Fine-grained reactive primitives for kou — Phase 3.
+//! Fine-grained reactive primitives for kou-ui — Phase 3.
 //!
 //! Signals are an **opt-in** complement to the hook-based default. Where
 //! `use_state` re-renders the whole component on every change, a signal

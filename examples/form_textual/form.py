@@ -25,7 +25,7 @@ from textual.widgets import Button, Checkbox, Input, Label, Static
 
 
 class FormApp(App[None]):
-    """Two text fields + checkbox + submit, mirroring the kou form."""
+    """Two text fields + checkbox + submit, mirroring the kou-ui form."""
 
     # Palette copied from `examples/form/src/main.rs`:
     #   APP_BG       = rgb(20, 20, 30)   → #14141e
@@ -101,7 +101,7 @@ class FormApp(App[None]):
         self._submit()
 
     def on_input_submitted(self, event: Input.Submitted) -> None:
-        # Enter inside any field also submits — same as the kou form.
+        # Enter inside any field also submits — same as the kou-ui form.
         self._submit()
 
     def _submit(self) -> None:

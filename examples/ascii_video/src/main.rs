@@ -20,8 +20,8 @@
 
 use std::env;
 
-use kou::prelude::*;
-use kou::style::{AlignItems, Dimension, JustifyContent};
+use kou_ui::prelude::*;
+use kou_ui::style::{AlignItems, Dimension, JustifyContent};
 use kou_video::{Frame, RenderMode, VideoHandle, VideoSource, ascii_video, use_video};
 
 /// Fraction of the terminal the player occupies. `0.9` leaves a 10%
@@ -279,6 +279,6 @@ fn app() -> Element {
 }
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
-    kou::tui::launch(app)?;
+    kou_ui::tui::launch(app)?;
     Ok(())
 }

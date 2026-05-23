@@ -19,9 +19,9 @@
 use std::thread;
 use std::time::Duration;
 
-use kou::prelude::*;
-use kou::style::{AlignItems, JustifyContent};
-use kou::{ComponentElement, Element};
+use kou_ui::prelude::*;
+use kou_ui::style::{AlignItems, JustifyContent};
+use kou_ui::{ComponentElement, Element};
 
 const N_ITEMS: usize = 50_000;
 const HEAVY_MS: u64 = 150;
@@ -210,6 +210,6 @@ fn app() -> Element {
 }
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
-    kou::tui::launch(app)?;
+    kou_ui::tui::launch(app)?;
     Ok(())
 }

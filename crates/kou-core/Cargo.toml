@@ -5,7 +5,7 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 publish.workspace = true
-description = "kou's brain: Fiber, Reconciler, Scheduler, Hooks storage."
+description = "kou-ui's brain: Fiber, Reconciler, Scheduler, Hooks storage."
 
 [dependencies]
 kou-events   = { workspace = true }

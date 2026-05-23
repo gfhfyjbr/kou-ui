@@ -18,13 +18,13 @@
 //! * `r`        → replace current entry with `/` (won't grow history)
 //! * `Esc`      → quit (the TUI renderer owns this)
 
-use kou::events::{DomEvent, Key};
-use kou::prelude::*;
-use kou::router::{
+use kou_ui::events::{DomEvent, Key};
+use kou_ui::prelude::*;
+use kou_ui::router::{
     Router, link_styled, routes, use_back, use_can_back, use_can_forward, use_forward,
     use_navigate, use_params, use_replace, use_route,
 };
-use kou::style::{AlignItems, Dimension, JustifyContent};
+use kou_ui::style::{AlignItems, Dimension, JustifyContent};
 
 const APP_BG: Color = Color::rgb(20, 20, 30);
 const HEADER_BG: Color = Color::rgb(45, 25, 65);
@@ -297,6 +297,6 @@ fn app() -> Element {
 }
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
-    kou::tui::launch(app)?;
+    kou_ui::tui::launch(app)?;
     Ok(())
 }

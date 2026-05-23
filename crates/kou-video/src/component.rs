@@ -197,7 +197,7 @@ impl AsciiVideoBuilder {
 /// source alive across renders.
 ///
 /// ```ignore
-/// use kou::prelude::*;
+/// use kou_ui::prelude::*;
 /// use kou_video::{ascii_video, use_video, GifSource, RenderMode};
 ///
 /// fn app() -> Element {
