@@ -205,22 +205,22 @@ pub fn to_taffy(style: &Style) -> taffy::Style {
         margin: margin_rect,
         border: border_rect,
         inset: inset_rect,
-        // CSS default — `content-box` — keeps `width` / `height` /
-        // `min-height` referring to the *inner* (content) box.
-        // `border-box` collapses border + padding into that same
-        // budget. Taffy's own default is `border-box`, which silently
-        // eats two rows of an `<input>`'s content area as soon as you
-        // add a border. We mirror CSS so styles read the way they read
-        // on the web.
+        // `border-box` is the framework-wide default — `width`,
+        // `height`, `min-height`, `max-height` describe the *outer*
+        // box, padding and border stay *inside* that budget. Matches
+        // Tailwind / React Native / Flutter / Yoga conventions and
+        // sidesteps the classic CSS footgun where `width: 100% +
+        // padding` overflows the parent by the padding amount.
         //
-        // `BoxSizing::Auto` is the framework-level default and means
-        // "the renderer picks". Tag-agnostic layout treats it as
-        // `ContentBox`; tag-aware code (e.g. `kou_tui`) overrides this
-        // before calling `to_taffy` for form widgets so they behave
-        // like Textual's `Input` (border-box outer sizing).
+        // Authors who want CSS-historical `content-box` semantics opt
+        // in explicitly via `Style::box_sizing(BoxSizing::ContentBox)`.
+        // `BoxSizing::Auto` (the framework default) collapses to
+        // border-box here; tag-aware renderers (e.g. `kou_tui`) used to
+        // override this for form widgets — that override is now a
+        // no-op since the global default already does the right thing.
         box_sizing: match style.box_sizing {
-            BoxSizing::BorderBox => taffy::BoxSizing::BorderBox,
-            _ => taffy::BoxSizing::ContentBox,
+            BoxSizing::ContentBox => taffy::BoxSizing::ContentBox,
+            _ => taffy::BoxSizing::BorderBox,
         },
         flex_direction: match style.flex_direction {
             FlexDirection::Row => taffy::FlexDirection::Row,

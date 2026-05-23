@@ -52,9 +52,7 @@ fn row_style(selected: bool) -> Style {
 }
 
 fn label_style() -> Style {
-    Style::flex_row()
-        .flex_grow(1.0)
-        .color(Color::WHITE)
+    Style::flex_row().flex_grow(1.0).color(Color::WHITE)
 }
 
 fn remove_button_style() -> Style {
@@ -147,7 +145,11 @@ fn app() -> Element {
         move |_event: &DomEvent<_>| {
             let length = items.len();
             set_selected.update(move |value| {
-                *value = if length == 0 { 0 } else { (*value + 1) % length };
+                *value = if length == 0 {
+                    0
+                } else {
+                    (*value + 1) % length
+                };
             });
         }
     };
@@ -277,11 +279,7 @@ fn app() -> Element {
                 .key(item.id.to_string())
                 .style(row_style(is_selected))
                 .on_click(select_handler)
-                .child(
-                    div()
-                        .style(label_style())
-                        .child(text(row_label)),
-                )
+                .child(div().style(label_style()).child(text(row_label)))
                 .child(
                     div()
                         .style(remove_button_style())
@@ -324,7 +322,7 @@ fn app() -> Element {
                 // visually anchored even when the list overflows.
                 .overflow(Overflow::Hidden)
                 .scroll_y(*scroll_y)
-                .padding(1.0)
+                .padding(2.0)
                 .gap(1.0)
                 .background(APP_BG),
         )
@@ -356,6 +354,7 @@ fn app() -> Element {
     div()
         .style(
             Style::flex_col()
+                // .padding(1.0)
                 .width(Dimension::Percent(100.0))
                 .height(Dimension::Percent(100.0))
                 .background(APP_BG)

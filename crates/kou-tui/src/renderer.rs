@@ -24,8 +24,8 @@ use kou_renderer::{
     Renderer, ScrollBehavior,
 };
 use kou_style::{
-    BorderEdges, BorderRadius, BorderRadiusValue, BorderStyle, BoxSizing, Color, Dimension,
-    OverflowAxis, Style, TextAlign,
+    BorderEdges, BorderRadius, BorderRadiusValue, BorderStyle, Color, Dimension, OverflowAxis,
+    Style, TextAlign,
 };
 
 /// Errors that may abort `launch`.
@@ -2789,25 +2789,15 @@ fn dimension_to_px(d: &Dimension) -> Option<f32> {
     }
 }
 
-/// Convert `style` to `taffy::Style`, applying the renderer's
-/// user-agent defaults for `box-sizing`.
+/// Convert `style` to `taffy::Style`.
 ///
-/// `BoxSizing::Auto` (the framework default) means "the renderer
-/// decides". For form widgets — `Input` and `TextArea` — we collapse
-/// it to `border-box` so a declared height stays the *outer* height
-/// even when a border is added. That matches Textual's `Input`
-/// (`height: 3` ⇒ 1 border + 1 content + 1 border) and the TUI
-/// expectation that `min_height(3) + border(1)` produces a 3-row
-/// widget, not a 5-row one. Every other tag keeps the CSS-historical
-/// `content-box`. An explicit `ContentBox` / `BorderBox` always wins.
-fn taffy_style_for(style: &Style, tag: ElementTag) -> taffy::Style {
-    let mut out = kou_layout::to_taffy(style);
-    if matches!(style.box_sizing, BoxSizing::Auto)
-        && matches!(tag, ElementTag::Input | ElementTag::TextArea)
-    {
-        out.box_sizing = taffy::BoxSizing::BorderBox;
-    }
-    out
+/// Used to fork the layout per tag (form widgets used to opt into
+/// `border-box` here), but the framework default is now `border-box`
+/// for every tag — see `kou_layout::to_taffy` — so this is just a
+/// thin pass-through. Kept as a hook so future tag-specific tweaks
+/// have an obvious place to land.
+fn taffy_style_for(style: &Style, _tag: ElementTag) -> taffy::Style {
+    kou_layout::to_taffy(style)
 }
 
 /// Default colour for a focused `Input` / `TextArea` border — matches
