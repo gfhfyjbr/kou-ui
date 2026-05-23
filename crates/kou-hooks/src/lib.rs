@@ -639,9 +639,7 @@ pub fn use_media_query(_query: &str) -> Ref<bool> {
 ///     .value(value.borrow().clone())
 ///     .on(EventKind::Input, on_input);
 /// ```
-pub fn use_controlled_input(
-    initial: impl Into<String>,
-) -> (State<String>, EventHandlerFn) {
+pub fn use_controlled_input(initial: impl Into<String>) -> (State<String>, EventHandlerFn) {
     let initial = Cell::new(Some(initial.into()));
     let (value, setter) = use_state(|| {
         initial
@@ -796,4 +794,341 @@ where
         });
     }
     committed
+}
+
+// ── use_async_value + Suspense ─────────────────────────────────────────────
+
+/// Result of an asynchronously-computed value bound to a component.
+///
+/// Returned by [`use_async_value`] and [`use_suspense_resource`]. The hook
+/// owns a worker thread that runs the supplied compute function; the value
+/// is [`AsyncValue::Loading`] until the worker returns, then transitions to
+/// [`AsyncValue::Ready`].
+///
+/// When the dependencies change while a worker is still in flight, the
+/// in-flight result is dropped (the receiver is replaced and a generation
+/// guard double-checks anything that races through), and a fresh worker is
+/// spawned for the new dependencies.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum AsyncValue<T> {
+    /// Background computation is currently running.
+    Loading,
+    /// Background computation finished; carries the latest result.
+    Ready(T),
+}
+
+impl<T> AsyncValue<T> {
+    /// `true` while the worker is still running.
+    pub fn is_loading(&self) -> bool {
+        matches!(self, Self::Loading)
+    }
+
+    /// Borrowed access to the computed value, if any.
+    pub fn ready(&self) -> Option<&T> {
+        match self {
+            Self::Ready(value) => Some(value),
+            Self::Loading => None,
+        }
+    }
+}
+
+/// Per-hook storage cell for [`use_async_value`]. Pairs the current
+/// generation with the latest value seen for it; the generation gates
+/// stale results from late-returning workers.
+struct AsyncCell<T> {
+    generation: u64,
+    value: AsyncValue<T>,
+}
+
+impl<T> Clone for AsyncCell<T>
+where
+    T: Clone,
+{
+    fn clone(&self) -> Self {
+        Self {
+            generation: self.generation,
+            value: self.value.clone(),
+        }
+    }
+}
+
+impl<T> fmt::Debug for AsyncCell<T>
+where
+    T: fmt::Debug,
+{
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("AsyncCell")
+            .field("generation", &self.generation)
+            .field("value", &self.value)
+            .finish()
+    }
+}
+
+/// Run `compute(deps)` on a worker thread and re-run whenever `deps`
+/// changes.
+///
+/// While the worker is running, the hook returns [`AsyncValue::Loading`].
+/// When the worker thread sends its result through an internal channel, the
+/// UI thread picks it up on the next animation frame and the hook returns
+/// [`AsyncValue::Ready`] with the value.
+///
+/// Each `deps` change spawns a fresh worker; results from abandoned workers
+/// are silently dropped — the receiver is replaced and a generation guard
+/// double-checks anything that races through.
+///
+/// Standalone form — use this when there is no Suspense boundary in scope.
+/// Inside a [`suspense`] tree, prefer [`use_suspense_resource`], which also
+/// registers the loading state with the surrounding boundary.
+pub fn use_async_value<D, T, F>(deps: D, compute: F) -> AsyncValue<T>
+where
+    D: Clone + PartialEq + Send + 'static,
+    T: Clone + Send + 'static,
+    F: FnOnce(D) -> T + Send + 'static,
+{
+    use std::sync::mpsc;
+    use std::thread;
+
+    let (cell, set_cell) = use_state(|| AsyncCell::<T> {
+        generation: 0,
+        value: AsyncValue::Loading,
+    });
+    // Bumped on every poll where the worker hasn't returned yet. Forces a
+    // re-render so `use_animation_frame_when` re-arms; without this the
+    // frame loop dies after the first poll (the callback would do nothing
+    // → no setter call → no scope-dirty → no re-arm).
+    let (_poll_tick, set_poll_tick) = use_state(|| 0u64);
+    let receiver_slot = use_ref::<Option<mpsc::Receiver<(u64, T)>>, _>(|| None);
+    let next_generation = use_ref(|| 0u64);
+
+    use_effect(deps.clone(), {
+        let set_cell = set_cell.clone();
+        let receiver_slot = receiver_slot.clone();
+        let next_generation = next_generation.clone();
+        let deps_for_worker = deps;
+        move || {
+            let new_generation = {
+                let mut generation = next_generation.borrow_mut();
+                *generation += 1;
+                *generation
+            };
+            let (sender, receiver) = mpsc::channel();
+            *receiver_slot.borrow_mut() = Some(receiver);
+            thread::spawn(move || {
+                let result = compute(deps_for_worker);
+                // Receiver may already have been replaced — the new worker
+                // will overwrite us anyway, so SendError here is benign.
+                drop(sender.send((new_generation, result)));
+            });
+            set_cell.set(AsyncCell {
+                generation: new_generation,
+                value: AsyncValue::Loading,
+            });
+        }
+    });
+
+    let snapshot = cell.get();
+    let current_generation = snapshot.generation;
+    let is_loading = snapshot.value.is_loading();
+    let current_value = snapshot.value.clone();
+
+    use_animation_frame_when(is_loading, {
+        let receiver_slot = receiver_slot.clone();
+        let set_cell = set_cell.clone();
+        let set_poll_tick = set_poll_tick.clone();
+        move |_elapsed_ms| {
+            let received = receiver_slot
+                .borrow()
+                .as_ref()
+                .and_then(|receiver| receiver.try_recv().ok());
+            match received {
+                Some((generation, value)) if generation == current_generation => {
+                    set_cell.set(AsyncCell {
+                        generation,
+                        value: AsyncValue::Ready(value),
+                    });
+                }
+                _ => {
+                    // Worker hasn't returned yet — re-render so the next
+                    // animation frame is re-armed.
+                    set_poll_tick.update(|tick| *tick = tick.wrapping_add(1));
+                }
+            }
+        }
+    });
+
+    current_value
+}
+
+// ── Suspense boundary ──────────────────────────────────────────────────────
+
+/// Context value provided by a [`suspense`] boundary.
+///
+/// Descendants that load asynchronously call [`SuspenseScope::register`]
+/// when they enter the loading state and [`SuspenseScope::unregister`] when
+/// they leave it; the boundary watches the resulting counter and renders its
+/// fallback whenever the count is non-zero.
+///
+/// You rarely construct or inspect this directly —
+/// [`use_suspense_resource`] handles the registration for you.
+#[derive(Clone, Debug)]
+pub struct SuspenseScope {
+    counter: Setter<u32>,
+}
+
+impl SuspenseScope {
+    /// Increment the boundary's pending-count by one.
+    pub fn register(&self) {
+        self.counter
+            .update(|count| *count = count.saturating_add(1));
+    }
+
+    /// Decrement the boundary's pending-count by one (saturating at zero).
+    pub fn unregister(&self) {
+        self.counter
+            .update(|count| *count = count.saturating_sub(1));
+    }
+}
+
+/// React-style Suspense boundary.
+///
+/// Renders `children()` while no descendant is loading. When any descendant
+/// returns [`AsyncValue::Loading`] from [`use_suspense_resource`], the
+/// boundary swaps in `fallback()` while keeping the children **mounted**
+/// (hidden via `display: none`) so their hook state — including any in-flight
+/// async work — survives across loading/ready transitions.
+///
+/// Both arguments are factories so each render starts from a fresh element
+/// tree without requiring [`kou_core::Element`] to be `Clone`.
+///
+/// ```ignore
+/// suspense(
+///     || text("⏳ computing…"),
+///     || vec![heavy_widget()],
+/// )
+/// ```
+pub fn suspense<FB, CH>(fallback: FB, children: CH) -> kou_core::Element
+where
+    FB: Fn() -> kou_core::Element + 'static,
+    CH: Fn() -> Vec<kou_core::Element> + 'static,
+{
+    use kou_core::{ComponentElement, Element, provide};
+
+    // Marker so every `suspense()` call shares a component type id and the
+    // reconciler treats them as the same component flavour across renders.
+    struct SuspenseMarker;
+
+    let fallback = Rc::new(fallback);
+    let children = Rc::new(children);
+
+    let render: Rc<dyn Fn() -> Element> = {
+        let fallback = Rc::clone(&fallback);
+        let children = Rc::clone(&children);
+        Rc::new(move || -> Element {
+            let (pending, set_pending) = use_state(|| 0u32);
+            let scope = SuspenseScope {
+                counter: set_pending,
+            };
+            let is_loading = *pending > 0;
+
+            // Both children and fallback stay mounted on every render so
+            // hook state (the in-flight worker, generation counters, …)
+            // survives loading↔ready transitions. The fallback collapses
+            // to a zero-width text node when the boundary is idle: a
+            // Text→Text diff is a single `SetText` mutation in TUI, while
+            // a `display: none` toggle would leave the previously-painted
+            // fallback cells on screen until the next full repaint.
+            //
+            // It is the caller's responsibility to make `children` emit
+            // visually-empty output while their own
+            // [`use_suspense_resource`] is in the [`AsyncValue::Loading`]
+            // state — otherwise the fallback overlaps with stale ready
+            // output.
+            let mut body = children();
+            body.push(if is_loading {
+                fallback()
+            } else {
+                kou_core::text("")
+            });
+
+            provide(scope, body)
+        })
+    };
+
+    Element::Component(Box::new(ComponentElement {
+        type_id: TypeId::of::<SuspenseMarker>(),
+        debug_name: "Suspense",
+        render,
+        key: None,
+    }))
+}
+
+/// Tracks register/unregister transitions against a [`SuspenseScope`] across
+/// re-renders.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+enum SuspenseRegistration {
+    /// First render — nothing to balance yet.
+    Uninit,
+    /// We have called `scope.register()` and owe a matching `unregister()`.
+    Registered,
+    /// Not loading, or no boundary in scope — nothing pending.
+    Idle,
+}
+
+/// Same as [`use_async_value`], but also registers the loading state with
+/// the nearest [`suspense`] boundary so the boundary's fallback shows while
+/// the worker is running.
+///
+/// Falls back to [`use_async_value`] semantics (no registration) when there
+/// is no boundary in scope.
+pub fn use_suspense_resource<D, T, F>(deps: D, compute: F) -> AsyncValue<T>
+where
+    D: Clone + PartialEq + Send + 'static,
+    T: Clone + Send + 'static,
+    F: FnOnce(D) -> T + Send + 'static,
+{
+    let boundary = use_context::<SuspenseScope>();
+    let value = use_async_value(deps, compute);
+    let registration = use_ref(|| SuspenseRegistration::Uninit);
+
+    let want_registered = value.is_loading() && boundary.is_some();
+    let current = registration.get();
+    let new_state = if want_registered {
+        SuspenseRegistration::Registered
+    } else {
+        SuspenseRegistration::Idle
+    };
+
+    if current != new_state {
+        match (current, new_state) {
+            (
+                SuspenseRegistration::Uninit | SuspenseRegistration::Idle,
+                SuspenseRegistration::Registered,
+            ) => {
+                if let Some(scope) = &boundary {
+                    scope.register();
+                }
+            }
+            (SuspenseRegistration::Registered, SuspenseRegistration::Idle) => {
+                if let Some(scope) = &boundary {
+                    scope.unregister();
+                }
+            }
+            _ => (),
+        }
+        registration.set(new_state);
+    }
+
+    let boundary_for_cleanup = boundary;
+    let registration_for_cleanup = registration.clone();
+    use_on_unmount(move || {
+        if matches!(
+            registration_for_cleanup.get(),
+            SuspenseRegistration::Registered
+        ) && let Some(scope) = boundary_for_cleanup
+        {
+            scope.unregister();
+        }
+    });
+
+    value
 }

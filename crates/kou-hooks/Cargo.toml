@@ -11,3 +11,4 @@ description = "Hooks for kou: use_state, use_effect, use_memo, use_ref, use_cont
 kou-core     = { workspace = true }
 kou-events   = { workspace = true }
 kou-renderer = { workspace = true }
+kou-style    = { workspace = true }
