@@ -1,10 +1,11 @@
 //! `FfmpegSource` — decode any container/codec FFmpeg understands.
 //!
 //! Enable the `ffmpeg` Cargo feature to pull this in. The source is a
-//! thin wrapper around `ffmpeg-next`: open a file, find the best video
-//! stream, configure an RGBA scaler at the source resolution, then
-//! produce one [`Frame`] per `next_frame()` call by pulling packets
-//! and pumping the decoder until it yields a picture.
+//! thin wrapper around `ffmpeg-the-third` (the maintained fork of
+//! `ffmpeg-next`): open a file, find the best video stream, configure
+//! an RGBA scaler at the source resolution, then produce one [`Frame`]
+//! per `next_frame()` call by pulling packets and pumping the decoder
+//! until it yields a picture.
 //!
 //! Unlike [`GifSource`](crate::gif_source::GifSource), this one
 //! **streams** — no `Vec<Frame>` cache. `reset()` re-opens the file
@@ -15,11 +16,11 @@ use std::error::Error;
 use std::fmt;
 use std::path::{Path, PathBuf};
 
-use ffmpeg_next as ffmpeg;
 use ffmpeg::format::{Pixel, input};
 use ffmpeg::media::Type;
 use ffmpeg::software::scaling::{Context as Scaler, Flags};
 use ffmpeg::util::frame::video::Video as FfVideo;
+use ffmpeg_the_third as ffmpeg;
 
 use crate::frame::Frame;
 use crate::source::VideoSource;
@@ -73,6 +74,15 @@ impl FfmpegSource {
         // `ffmpeg::init()` is idempotent and the docs explicitly
         // recommend calling it at every entry point.
         ffmpeg::init()?;
+        // Silence FFmpeg's stderr logger. The library writes things
+        // like "Error parsing Opus packet header" and "No accelerated
+        // colorspace conversion found from yuv420p to rgba" straight
+        // to stderr, which trashes any TUI rendering on top of it
+        // (and ours is the primary consumer). This is a *global*
+        // FFmpeg setting — if a caller needs to see the logs they
+        // can raise it again with
+        // `ffmpeg_the_third::util::log::set_level(...)`.
+        ffmpeg::util::log::set_level(ffmpeg::util::log::Level::Quiet);
 
         let path: PathBuf = path.as_ref().to_path_buf();
         let state = Self::build_state(&path)?;
@@ -109,8 +119,7 @@ impl FfmpegSource {
             .ok_or_else(|| FfmpegError(ffmpeg::Error::StreamNotFound))?;
         let stream_index = stream.index();
 
-        let decoder_ctx =
-            ffmpeg::codec::context::Context::from_parameters(stream.parameters())?;
+        let decoder_ctx = ffmpeg::codec::context::Context::from_parameters(stream.parameters())?;
         let decoder = decoder_ctx.decoder().video()?;
 
         let scaler = Scaler::get(
@@ -173,8 +182,18 @@ impl VideoSource for FfmpegSource {
                 return None;
             }
             // Need more bytes — pull the next packet, or flush at EOF.
+            // `ffmpeg-the-third` yields `Result<(Stream, Packet), Error>`
+            // from `packets()`; we treat a hard error the same as EOF
+            // so the player can loop or stop rather than panicking.
             let mut sent_any = false;
-            while let Some((stream, packet)) = st.ictx.packets().next() {
+            for item in st.ictx.packets().by_ref() {
+                let (stream, packet) = match item {
+                    Ok(pair) => pair,
+                    Err(_) => {
+                        st.eof = true;
+                        break;
+                    }
+                };
                 if stream.index() == st.stream_index {
                     if st.decoder.send_packet(&packet).is_err() {
                         return None;
@@ -183,7 +202,7 @@ impl VideoSource for FfmpegSource {
                     break;
                 }
             }
-            if !sent_any {
+            if !sent_any && !st.eof {
                 let _ = st.decoder.send_eof();
                 st.eof = true;
             }

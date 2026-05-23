@@ -61,16 +61,19 @@
 
 #![deny(missing_debug_implementations)]
 
+mod component;
 pub mod frame;
 mod render;
 mod source;
-mod component;
 
 #[cfg(feature = "gif")]
 mod gif_source;
 
 #[cfg(feature = "ffmpeg")]
 mod ffmpeg_source;
+
+#[cfg(any(feature = "gif", feature = "ffmpeg"))]
+mod auto_source;
 
 pub use crate::component::{AsciiVideoBuilder, Fps, VideoConfig, ascii_video, use_video};
 pub use crate::frame::Frame;
@@ -82,3 +85,6 @@ pub use crate::gif_source::{GifLoadError, GifSource};
 
 #[cfg(feature = "ffmpeg")]
 pub use crate::ffmpeg_source::{FfmpegError, FfmpegSource};
+
+#[cfg(any(feature = "gif", feature = "ffmpeg"))]
+pub use crate::auto_source::{MediaKind, OpenError, detect_kind, open};

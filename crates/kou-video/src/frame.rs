@@ -81,8 +81,7 @@ impl Frame {
             let src_y = (ty as f32 * sy) as u32;
             for tx in 0..target_w {
                 let src_x = (tx as f32 * sx) as u32;
-                let src_i = ((src_y.min(self.height - 1) * self.width
-                    + src_x.min(self.width - 1))
+                let src_i = ((src_y.min(self.height - 1) * self.width + src_x.min(self.width - 1))
                     * 4) as usize;
                 let dst_i = ((ty * target_w + tx) * 4) as usize;
                 out[dst_i..dst_i + 4].copy_from_slice(&self.rgba[src_i..src_i + 4]);

@@ -8,4 +8,4 @@ publish.workspace = true
 
 [dependencies]
 kou       = { workspace = true, features = ["tui"] }
-kou-video = { workspace = true }
+kou-video = { workspace = true, features = ["gif", "ffmpeg"] }

@@ -2,12 +2,14 @@
 //!
 //! Plays a video as ASCII / half-block art inside the terminal. By
 //! default it shows a self-contained procedural "plasma" animation —
-//! no assets required. Pass a path to an animated GIF on the command
-//! line to play that instead:
+//! no assets required. Pass a path to a media file on the command
+//! line to play that instead; the source decoder (GIF vs. FFmpeg) is
+//! picked automatically from the file's magic bytes:
 //!
 //! ```bash
 //! cargo run -p ascii_video --release
 //! cargo run -p ascii_video --release -- path/to/clip.gif
+//! cargo run -p ascii_video --release -- path/to/clip.mp4
 //! ```
 //!
 //! Controls (mouse-click the buttons):
@@ -19,11 +21,12 @@
 use std::env;
 
 use kou::prelude::*;
-use kou::style::{AlignItems, JustifyContent};
-use kou_video::{Frame, GifSource, RenderMode, VideoHandle, VideoSource, ascii_video, use_video};
+use kou::style::{AlignItems, Dimension, JustifyContent};
+use kou_video::{Frame, RenderMode, VideoHandle, VideoSource, ascii_video, use_video};
 
-const TARGET_COLS: u32 = 96;
-const TARGET_ROWS: u32 = 32;
+/// Fraction of the terminal the player occupies. `0.9` leaves a 10%
+/// margin around the picture for the toolbar and the help line.
+const TERMINAL_FILL: f32 = 0.9;
 
 // ── Procedural source: animated plasma in HSV-space ───────────────────────
 
@@ -147,11 +150,7 @@ fn toolbar(
             Color::rgb(40, 60, 80)
         };
         let setter = set_mode.clone();
-        pill(
-            label.to_string(),
-            bg,
-            Box::new(move |_| setter.set(mode)),
-        )
+        pill(label.to_string(), bg, Box::new(move |_| setter.set(mode)))
     };
 
     let qbits_btn = |label: &str, bits: u8| -> Element {
@@ -162,11 +161,7 @@ fn toolbar(
             Color::rgb(70, 50, 30)
         };
         let setter = set_qbits.clone();
-        pill(
-            label.to_string(),
-            bg,
-            Box::new(move |_| setter.set(bits)),
-        )
+        pill(label.to_string(), bg, Box::new(move |_| setter.set(bits)))
     };
 
     let play_label = if playing { "PAUSE" } else { "PLAY" };
@@ -194,20 +189,12 @@ fn toolbar(
         .child(mode_btn("HALF", RenderMode::HalfBlock))
         .child(mode_btn("ASCII", RenderMode::AsciiGradient))
         .child(mode_btn("COLOR", RenderMode::ColoredAscii))
-        .child(
-            div()
-                .style(Style::new().width(2.0))
-                .build(),
-        )
+        .child(div().style(Style::new().width(2.0)).build())
         .child(qbits_btn("TRUE", 8))
         .child(qbits_btn("Q6", 6))
         .child(qbits_btn("Q5", 5))
         .child(qbits_btn("Q4", 4))
-        .child(
-            div()
-                .style(Style::new().width(2.0))
-                .build(),
-        )
+        .child(div().style(Style::new().width(2.0)).build())
         .child(play_btn)
         .build()
 }
@@ -220,12 +207,14 @@ fn app() -> Element {
     let (qbits, set_qbits) = use_state(|| 8u8);
 
     // Pick a source once and cache it across renders. The CLI arg
-    // controls which kind — a real GIF (if a path was given) or the
-    // built-in plasma fallback (otherwise).
+    // controls which kind — a real media file (if a path was given) or
+    // the built-in plasma fallback (otherwise). `kou_video::open`
+    // sniffs the file's magic bytes and routes to `GifSource` or
+    // `FfmpegSource` automatically.
     let video: VideoHandle = use_video(|| -> Box<dyn VideoSource> {
         match env::args().nth(1) {
-            Some(path) => match GifSource::open(&path) {
-                Ok(src) => Box::new(src),
+            Some(path) => match kou_video::open(&path) {
+                Ok(src) => src,
                 Err(err) => {
                     // Failed to load the file — bail out to plasma so
                     // the example always shows *something*. The error
@@ -240,23 +229,34 @@ fn app() -> Element {
 
     // `use_video`'s init closure currently returns the trait object
     // directly, so we just hand the handle on to the player.
+    // The container is left unstyled so the pixmap sits flush inside
+    // its layout box — no padding ring around the picture, no
+    // off-black fill bleeding past the bitmap.
     let player = ascii_video(video)
         .mode(*mode)
-        .cols(TARGET_COLS)
-        .rows(TARGET_ROWS)
+        .fit_terminal(TERMINAL_FILL)
         .fps(60.0)
         .playing(*playing)
         .looping(true)
         .quantize(*qbits)
-        .container_style(Style::new().padding(1.0).background(Color::rgb(10, 10, 12)))
         .build();
 
+    // Fill the whole terminal viewport and centre the toolbar/player/
+    // footer stack on both axes. `Dimension::Percent(100.0)` re-derives
+    // from the current terminal size on every render, so the layout
+    // re-centres automatically when the window is resized. A solid
+    // black fill overrides whatever theme background the host terminal
+    // uses, so the picture sits on a neutral, predictable canvas.
     div()
         .style(
             Style::flex_col()
+                .width(Dimension::Percent(100.0))
+                .height(Dimension::Percent(100.0))
                 .padding(1.0)
                 .gap(1.0)
-                .align_items(AlignItems::Start),
+                .background(Color::BLACK)
+                .justify_content(JustifyContent::Center)
+                .align_items(AlignItems::Center),
         )
         .child(toolbar(
             *mode,

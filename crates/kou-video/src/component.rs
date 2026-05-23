@@ -54,6 +54,12 @@ pub struct VideoConfig {
     /// fidelity for terminal throughput — see
     /// [`AsciiVideoBuilder::quantize`].
     pub quantize_bits: u8,
+    /// When `Some(fraction)`, the player stretches to occupy that
+    /// fraction of the controlling terminal (clamped to `0.01..=1.0`),
+    /// recomputed on every render so the picture follows live resizes
+    /// while the animation loop is active. Overrides `cols` / `rows`.
+    /// Set via [`AsciiVideoBuilder::fit_terminal`].
+    pub fit_terminal_fraction: Option<f32>,
 }
 
 impl std::fmt::Debug for VideoConfig {
@@ -97,6 +103,23 @@ impl AsciiVideoBuilder {
     pub fn auto_size(mut self) -> Self {
         self.config.cols = None;
         self.config.rows = None;
+        self.config.fit_terminal_fraction = None;
+        self
+    }
+
+    /// Stretch the player to occupy `fraction` of the controlling
+    /// terminal, preserving the source's aspect ratio.
+    ///
+    /// The size is recomputed on every render, so the picture follows
+    /// live terminal resizes while the animation loop is running. The
+    /// fraction is clamped to `0.01..=1.0`; pass `0.9` for "use most of
+    /// the screen but leave room for surrounding widgets".
+    ///
+    /// Overrides any earlier [`cols`](Self::cols) / [`rows`](Self::rows)
+    /// values. Aspect-ratio fitting assumes the typical 2:1 (h:w)
+    /// terminal cell — wider/narrower fonts will look mildly stretched.
+    pub fn fit_terminal(mut self, fraction: f32) -> Self {
+        self.config.fit_terminal_fraction = Some(fraction.clamp(0.01, 1.0));
         self
     }
 
@@ -199,6 +222,7 @@ pub fn ascii_video(source: VideoHandle) -> AsciiVideoBuilder {
             ascii_ramp: DEFAULT_ASCII_RAMP,
             container_style: Style::new(),
             quantize_bits: 8,
+            fit_terminal_fraction: None,
         },
     }
 }
@@ -319,15 +343,54 @@ fn inter_frame_delay(fps: Fps, current_frame: &kou_hooks::Ref<Option<Frame>>) ->
 
 /// Decide how many terminal cells we render to.
 ///
-/// * `(cols, rows)` set by the user wins.
-/// * Otherwise we fall back to the source's natural pixel dimensions,
-///   halving the row count in [`RenderMode::HalfBlock`] (where each
-///   terminal row holds two pixel rows).
+/// Precedence:
+///
+/// 1. `fit_terminal_fraction` — aspect-aware fill of the current
+///    terminal, re-evaluated on every render so live resizes apply.
+/// 2. Explicit `(cols, rows)` from the builder.
+/// 3. The source's natural pixel dimensions, halving the row count in
+///    [`RenderMode::HalfBlock`] (each terminal row holds two pixel rows).
 fn resolve_grid(frame: &Frame, cfg: &VideoConfig) -> (u32, u32) {
+    if let Some(fraction) = cfg.fit_terminal_fraction {
+        return fit_grid_to_terminal(frame, fraction);
+    }
     let cols = cfg.cols.unwrap_or(frame.width.max(1));
     let rows = cfg.rows.unwrap_or_else(|| match cfg.mode {
         RenderMode::HalfBlock => frame.height.div_ceil(2).max(1),
         RenderMode::AsciiGradient | RenderMode::ColoredAscii => frame.height.max(1),
     });
     (cols.max(1), rows.max(1))
+}
+
+/// Largest `(cols, rows)` cell grid that fits inside `fraction` of the
+/// terminal while preserving the source's pixel aspect ratio.
+///
+/// A typical terminal cell renders ~2× tall as wide, so one cell row of
+/// `rows` cells covers `rows * 2 * cell_w` of vertical space against
+/// `cols * cell_w` horizontal. Matching `video_h / video_w` therefore
+/// requires `rows / cols == (video_h / video_w) / 2`. We try filling
+/// the width first, then fall back to filling the height if the derived
+/// row count overflows the budget. The mode (half-block vs. ASCII)
+/// doesn't change the *visual* aspect — only how many source pixels we
+/// can pack into each cell — so the formula is the same for all modes.
+fn fit_grid_to_terminal(frame: &Frame, fraction: f32) -> (u32, u32) {
+    // Typical h:w of a terminal cell. Most monospace fonts (iTerm2,
+    // Alacritty, Kitty, default Terminal.app) sit close to 2:1; users
+    // with narrow/wide fonts will see mild stretching.
+    const CELL_ASPECT_H_TO_W: f32 = 2.0;
+
+    let (term_cols, term_rows) = kou_tui::terminal_size();
+    let budget_cols = ((term_cols as f32 * fraction).floor() as u32).max(1);
+    let budget_rows = ((term_rows as f32 * fraction).floor() as u32).max(1);
+
+    let video_w = frame.width.max(1) as f32;
+    let video_h = frame.height.max(1) as f32;
+    let target_rows_per_col = (video_h / video_w) / CELL_ASPECT_H_TO_W;
+
+    let rows_from_width = (budget_cols as f32 * target_rows_per_col).floor() as u32;
+    if rows_from_width <= budget_rows {
+        return (budget_cols, rows_from_width.max(1));
+    }
+    let cols_from_height = (budget_rows as f32 / target_rows_per_col).floor() as u32;
+    (cols_from_height.max(1), budget_rows)
 }
