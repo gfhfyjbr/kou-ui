@@ -425,7 +425,10 @@ pub trait AriaAttributes: Sized {
 
 impl<T: ElementType> AriaAttributes for ElementBuilder<T> {
     fn role(self, r: Role) -> Self {
-        self.attr(AttrName::Role, AttrValue::Str(std::borrow::Cow::Borrowed(r.as_str())))
+        self.attr(
+            AttrName::Role,
+            AttrValue::Str(std::borrow::Cow::Borrowed(r.as_str())),
+        )
     }
     fn aria_label(self, v: impl Into<String>) -> Self {
         self.attr(AttrName::AriaLabel, v.into())
@@ -443,19 +446,31 @@ impl<T: ElementType> AriaAttributes for ElementBuilder<T> {
         self.attr(AttrName::AriaExpanded, v)
     }
     fn aria_pressed(self, v: AriaTristate) -> Self {
-        self.attr(AttrName::AriaPressed, AttrValue::Str(std::borrow::Cow::Borrowed(v.as_str())))
+        self.attr(
+            AttrName::AriaPressed,
+            AttrValue::Str(std::borrow::Cow::Borrowed(v.as_str())),
+        )
     }
     fn aria_checked(self, v: AriaTristate) -> Self {
-        self.attr(AttrName::AriaChecked, AttrValue::Str(std::borrow::Cow::Borrowed(v.as_str())))
+        self.attr(
+            AttrName::AriaChecked,
+            AttrValue::Str(std::borrow::Cow::Borrowed(v.as_str())),
+        )
     }
     fn aria_selected(self, v: bool) -> Self {
         self.attr(AttrName::AriaSelected, v)
     }
     fn aria_current(self, v: AriaCurrent) -> Self {
-        self.attr(AttrName::AriaCurrent, AttrValue::Str(std::borrow::Cow::Borrowed(v.as_str())))
+        self.attr(
+            AttrName::AriaCurrent,
+            AttrValue::Str(std::borrow::Cow::Borrowed(v.as_str())),
+        )
     }
     fn aria_live(self, v: AriaLive) -> Self {
-        self.attr(AttrName::AriaLive, AttrValue::Str(std::borrow::Cow::Borrowed(v.as_str())))
+        self.attr(
+            AttrName::AriaLive,
+            AttrValue::Str(std::borrow::Cow::Borrowed(v.as_str())),
+        )
     }
     fn aria_atomic(self, v: bool) -> Self {
         self.attr(AttrName::AriaAtomic, v)
@@ -467,7 +482,10 @@ impl<T: ElementType> AriaAttributes for ElementBuilder<T> {
         self.attr(AttrName::AriaDisabled, v)
     }
     fn aria_invalid(self, v: AriaInvalid) -> Self {
-        self.attr(AttrName::AriaInvalid, AttrValue::Str(std::borrow::Cow::Borrowed(v.as_str())))
+        self.attr(
+            AttrName::AriaInvalid,
+            AttrValue::Str(std::borrow::Cow::Borrowed(v.as_str())),
+        )
     }
     fn aria_required(self, v: bool) -> Self {
         self.attr(AttrName::AriaRequired, v)
@@ -479,7 +497,10 @@ impl<T: ElementType> AriaAttributes for ElementBuilder<T> {
         self.attr(AttrName::AriaModal, v)
     }
     fn aria_haspopup(self, v: AriaHasPopup) -> Self {
-        self.attr(AttrName::AriaHasPopup, AttrValue::Str(std::borrow::Cow::Borrowed(v.as_str())))
+        self.attr(
+            AttrName::AriaHasPopup,
+            AttrValue::Str(std::borrow::Cow::Borrowed(v.as_str())),
+        )
     }
     fn aria_controls(self, v: impl Into<String>) -> Self {
         self.attr(AttrName::AriaControls, v.into())
@@ -503,10 +524,16 @@ impl<T: ElementType> AriaAttributes for ElementBuilder<T> {
         self.attr(AttrName::AriaValueText, v.into())
     }
     fn aria_orientation(self, v: AriaOrientation) -> Self {
-        self.attr(AttrName::AriaOrientation, AttrValue::Str(std::borrow::Cow::Borrowed(v.as_str())))
+        self.attr(
+            AttrName::AriaOrientation,
+            AttrValue::Str(std::borrow::Cow::Borrowed(v.as_str())),
+        )
     }
     fn aria_sort(self, v: AriaSort) -> Self {
-        self.attr(AttrName::AriaSort, AttrValue::Str(std::borrow::Cow::Borrowed(v.as_str())))
+        self.attr(
+            AttrName::AriaSort,
+            AttrValue::Str(std::borrow::Cow::Borrowed(v.as_str())),
+        )
     }
     fn aria_level(self, v: u8) -> Self {
         self.attr(AttrName::AriaLevel, v as i64)
@@ -545,7 +572,10 @@ impl<T: ElementType> AriaAttributes for ElementBuilder<T> {
         self.attr(AttrName::AriaPlaceholder, v.into())
     }
     fn aria_autocomplete(self, v: AriaAutocomplete) -> Self {
-        self.attr(AttrName::AriaAutoComplete, AttrValue::Str(std::borrow::Cow::Borrowed(v.as_str())))
+        self.attr(
+            AttrName::AriaAutoComplete,
+            AttrValue::Str(std::borrow::Cow::Borrowed(v.as_str())),
+        )
     }
     fn aria_key_shortcuts(self, v: impl Into<String>) -> Self {
         self.attr(AttrName::AriaKeyShortcuts, v.into())

@@ -53,9 +53,13 @@ fn unhandled_event_reaches_renderer_default() {
     rec.mount(component(root_with_keydown));
     let target = first_keyboard_target(&mut rec);
 
-    rec.renderer_mut().push_event(DomEvent::Keyboard(
-        KeyboardEvent::new_minimal(KeyKind::Down, target, Key::Escape, Modifiers::empty()),
-    ));
+    rec.renderer_mut()
+        .push_event(DomEvent::Keyboard(KeyboardEvent::new_minimal(
+            KeyKind::Down,
+            target,
+            Key::Escape,
+            Modifiers::empty(),
+        )));
     rec.tick();
 
     assert_eq!(
@@ -72,9 +76,13 @@ fn prevent_default_blocks_renderer_default() {
     rec.mount(component(root_with_keydown));
     let target = first_keyboard_target(&mut rec);
 
-    rec.renderer_mut().push_event(DomEvent::Keyboard(
-        KeyboardEvent::new_minimal(KeyKind::Down, target, Key::Escape, Modifiers::empty()),
-    ));
+    rec.renderer_mut()
+        .push_event(DomEvent::Keyboard(KeyboardEvent::new_minimal(
+            KeyKind::Down,
+            target,
+            Key::Escape,
+            Modifiers::empty(),
+        )));
     rec.tick();
 
     assert!(
@@ -105,9 +113,13 @@ fn event_with_no_listeners_reaches_renderer_default() {
         })
         .unwrap();
 
-    rec.renderer_mut().push_event(DomEvent::Keyboard(
-        KeyboardEvent::new_minimal(KeyKind::Down, target, Key::Escape, Modifiers::empty()),
-    ));
+    rec.renderer_mut()
+        .push_event(DomEvent::Keyboard(KeyboardEvent::new_minimal(
+            KeyKind::Down,
+            target,
+            Key::Escape,
+            Modifiers::empty(),
+        )));
     rec.tick();
 
     assert_eq!(rec.renderer().unhandled_events.len(), 1);
@@ -141,11 +153,12 @@ fn click_on_handler_still_treated_as_unhandled_if_not_prevented() {
         })
         .unwrap();
 
-    rec.renderer_mut().push_event(DomEvent::Click(ClickEvent::new(
-        target,
-        MouseButton::Left,
-        Modifiers::empty(),
-    )));
+    rec.renderer_mut()
+        .push_event(DomEvent::Click(ClickEvent::new(
+            target,
+            MouseButton::Left,
+            Modifiers::empty(),
+        )));
     rec.tick();
 
     assert_eq!(rec.renderer().unhandled_events.len(), 1);

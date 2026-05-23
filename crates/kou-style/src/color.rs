@@ -11,15 +11,40 @@
 #[non_exhaustive]
 pub enum Color {
     /// 8-bit sRGB. Always-on, the workhorse variant.
-    Srgb { r: u8, g: u8, b: u8, a: u8 },
+    Srgb {
+        r: u8,
+        g: u8,
+        b: u8,
+        a: u8,
+    },
     /// `hsl(h, s%, l%, a)` — `h` in degrees, `s/l` in `0..=1`, `a` in `0..=1`.
-    Hsl { h: f32, s: f32, l: f32, a: f32 },
+    Hsl {
+        h: f32,
+        s: f32,
+        l: f32,
+        a: f32,
+    },
     /// `hwb(h, w%, b%, a)`.
-    Hwb { h: f32, w: f32, b: f32, a: f32 },
+    Hwb {
+        h: f32,
+        w: f32,
+        b: f32,
+        a: f32,
+    },
     /// `oklch(L, C, H, a)` — `L` in `0..=1`, `C` typically `0..=0.4`, `H` in degrees.
-    Oklch { l: f32, c: f32, h: f32, a: f32 },
+    Oklch {
+        l: f32,
+        c: f32,
+        h: f32,
+        a: f32,
+    },
     /// `oklab(L, a, b, alpha)`.
-    Oklab { l: f32, a_axis: f32, b_axis: f32, alpha: f32 },
+    Oklab {
+        l: f32,
+        a_axis: f32,
+        b_axis: f32,
+        alpha: f32,
+    },
 
     /// Keyword: inherits the cascaded `color`.
     CurrentColor,
@@ -127,10 +152,27 @@ impl Color {
                 b,
                 a: (clamped * 255.0).round() as u8,
             },
-            Self::Hsl { h, s, l, .. } => Self::Hsl { h, s, l, a: clamped },
-            Self::Hwb { h, w, b, .. } => Self::Hwb { h, w, b, a: clamped },
-            Self::Oklch { l, c, h, .. } => Self::Oklch { l, c, h, a: clamped },
-            Self::Oklab { l, a_axis, b_axis, .. } => Self::Oklab {
+            Self::Hsl { h, s, l, .. } => Self::Hsl {
+                h,
+                s,
+                l,
+                a: clamped,
+            },
+            Self::Hwb { h, w, b, .. } => Self::Hwb {
+                h,
+                w,
+                b,
+                a: clamped,
+            },
+            Self::Oklch { l, c, h, .. } => Self::Oklch {
+                l,
+                c,
+                h,
+                a: clamped,
+            },
+            Self::Oklab {
+                l, a_axis, b_axis, ..
+            } => Self::Oklab {
                 l,
                 a_axis,
                 b_axis,
@@ -442,8 +484,9 @@ fn strip_func<'a>(s: &'a str, name: &str) -> Option<String> {
 fn parse_hex(rest: &str) -> Result<Color, ParseColorError> {
     let chars: Vec<char> = rest.chars().collect();
     let pair = |a: char, b: char| -> Result<u8, ParseColorError> {
-        u8::from_str_radix(&format!("{a}{b}"), 16)
-            .map_err(|_| ParseColorError { message: format!("bad hex pair `{a}{b}`") })
+        u8::from_str_radix(&format!("{a}{b}"), 16).map_err(|_| ParseColorError {
+            message: format!("bad hex pair `{a}{b}`"),
+        })
     };
     let dup = |c: char| -> Result<u8, ParseColorError> { pair(c, c) };
     match chars.len() {
@@ -494,9 +537,9 @@ fn split_args(args: &str) -> (Vec<String>, Option<String>) {
 }
 
 fn parse_number(s: &str) -> Result<f32, ParseColorError> {
-    s.trim()
-        .parse::<f32>()
-        .map_err(|_| ParseColorError { message: format!("bad number `{s}`") })
+    s.trim().parse::<f32>().map_err(|_| ParseColorError {
+        message: format!("bad number `{s}`"),
+    })
 }
 
 fn parse_percent_or_byte(s: &str, scale: f32) -> Result<f32, ParseColorError> {

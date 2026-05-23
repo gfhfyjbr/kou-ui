@@ -2,13 +2,19 @@
 //! reconciler and what user-installed handlers receive.
 
 use crate::animation::AnimationEvent;
+use crate::animation::AnimationKind;
 use crate::click::ClickEvent;
 use crate::clipboard::ClipboardEvent;
+use crate::clipboard::ClipboardKind;
 use crate::composition::CompositionEvent;
+use crate::composition::CompositionKind;
 use crate::custom::CustomEvent;
 use crate::drag::DragEvent;
+use crate::drag::DragKind;
 use crate::focus::FocusEvent;
+use crate::focus::FocusKind;
 use crate::form::FormEvent;
+use crate::form::FormKind;
 use crate::input::{BeforeInputEvent, ChangeEvent, InputEvent};
 use crate::keyboard::{KeyKind, KeyboardEvent};
 use crate::kind::EventKind;
@@ -23,15 +29,9 @@ use crate::selection::{SelectionEvent, SelectionKind};
 use crate::toggle::{ToggleEvent, ToggleKind};
 use crate::touch::{TouchEvent, TouchKind};
 use crate::transition::TransitionEvent;
+use crate::transition::TransitionKind;
 use crate::wheel::WheelEvent;
 use crate::window::WindowEvent;
-use crate::animation::AnimationKind;
-use crate::clipboard::ClipboardKind;
-use crate::composition::CompositionKind;
-use crate::drag::DragKind;
-use crate::focus::FocusKind;
-use crate::form::FormKind;
-use crate::transition::TransitionKind;
 
 /// A unified event delivered from a renderer into the core.
 #[derive(Clone, Debug, PartialEq)]

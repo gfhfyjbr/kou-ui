@@ -25,11 +25,13 @@ fn click_first_listener(reconciler: &mut Reconciler<NoOpRenderer>) {
             _ => None,
         })
         .expect("first render must register a click listener");
-    reconciler.renderer_mut().push_event(DomEvent::Click(ClickEvent::new(
-        target as HostId,
-        MouseButton::Left,
-        Modifiers::empty(),
-    )));
+    reconciler
+        .renderer_mut()
+        .push_event(DomEvent::Click(ClickEvent::new(
+            target as HostId,
+            MouseButton::Left,
+            Modifiers::empty(),
+        )));
     reconciler.tick();
 }
 

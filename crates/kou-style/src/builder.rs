@@ -17,8 +17,8 @@ use crate::grid::{GridLine, TrackList};
 use crate::shadow::BoxShadow;
 use crate::style::Style;
 use crate::text::{
-    FontFamilyList, FontStyle, FontWeight, LineHeight, TextAlign, TextDecoration, TextDecorationLine,
-    TextOverflow, TextShadow, TextTransform, WhiteSpace,
+    FontFamilyList, FontStyle, FontWeight, LineHeight, TextAlign, TextDecoration,
+    TextDecorationLine, TextOverflow, TextShadow, TextTransform, WhiteSpace,
 };
 use crate::transform::{Angle, TransformFunction};
 

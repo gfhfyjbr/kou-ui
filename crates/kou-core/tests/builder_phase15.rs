@@ -14,9 +14,7 @@ use kou_core::{
 };
 use kou_renderer::{AttrName, AttrValue, ElementTag, Mutation, PropMode};
 
-fn mount_and_capture(
-    el: kou_core::Element,
-) -> (Reconciler<NoOpRenderer>, Vec<Mutation>) {
+fn mount_and_capture(el: kou_core::Element) -> (Reconciler<NoOpRenderer>, Vec<Mutation>) {
     let mut reconciler = Reconciler::new(NoOpRenderer::default());
     reconciler.mount(el);
     let mutations = reconciler.renderer().mutations.clone();
@@ -140,9 +138,9 @@ fn dialog_open_attribute() {
 fn comment_node_renders_as_text() {
     let el = comment(" hello ");
     let (_, mutations) = mount_and_capture(el);
-    let saw_text = mutations.iter().any(|m| {
-        matches!(m, Mutation::CreateText { text, .. } if text.contains("<!-- hello -->"))
-    });
+    let saw_text = mutations
+        .iter()
+        .any(|m| matches!(m, Mutation::CreateText { text, .. } if text.contains("<!-- hello -->")));
     assert!(saw_text, "got {mutations:?}");
 }
 
@@ -187,16 +185,18 @@ fn attr_default_mode_matches_attrname_metadata() {
         AttrName::Value.prop_mode(),
         PropMode::PropertyVolatile
     ));
-    assert!(matches!(
-        AttrName::Placeholder.prop_mode(),
-        PropMode::Auto
-    ));
+    assert!(matches!(AttrName::Placeholder.prop_mode(), PropMode::Auto));
 }
 
 fn host_node_count(mutations: &[Mutation]) -> usize {
     mutations
         .iter()
-        .filter(|m| matches!(m, Mutation::CreateElement { .. } | Mutation::CreateText { .. }))
+        .filter(|m| {
+            matches!(
+                m,
+                Mutation::CreateElement { .. } | Mutation::CreateText { .. }
+            )
+        })
         .count()
 }
 
@@ -263,8 +263,14 @@ fn option_of_builder_compiles_and_renders() {
     let maybe_child: Option<_> = Some(p().child(text("inside")));
     let el = div().child(maybe_child).build();
     let (_, mutations) = mount_and_capture(el);
-    let saw_p = mutations
-        .iter()
-        .any(|m| matches!(m, Mutation::CreateElement { tag: ElementTag::P, .. }));
+    let saw_p = mutations.iter().any(|m| {
+        matches!(
+            m,
+            Mutation::CreateElement {
+                tag: ElementTag::P,
+                ..
+            }
+        )
+    });
     assert!(saw_p, "expected <p> from Some(builder), got {mutations:?}");
 }

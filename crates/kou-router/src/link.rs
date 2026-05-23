@@ -37,13 +37,15 @@ pub fn link_styled(href: impl Into<String>, child: impl IntoElement, style: Styl
 
 /// Lower-level constructor — returns the `<a>` builder unevaluated so the
 /// caller can attach extra attributes / event handlers before `.build()`.
-pub fn link_builder(href: impl Into<String>, child: impl IntoElement) -> ElementBuilder<kou_core::AElementType> {
+pub fn link_builder(
+    href: impl Into<String>,
+    child: impl IntoElement,
+) -> ElementBuilder<kou_core::AElementType> {
     let href = href.into();
     let ctx = use_context::<RouterContext>();
     let navigate = ctx.as_ref().map(|c| c.navigate.clone());
     let href_for_click = href.clone();
-    a()
-        .attr(AttrName::Href, href.clone())
+    a().attr(AttrName::Href, href.clone())
         .on_click(move |_| {
             if let Some(nav) = navigate.as_ref() {
                 nav(&href_for_click);
@@ -66,10 +68,7 @@ pub fn nav_link(
 ) -> Element {
     let href = href.into();
     let ctx = use_context::<RouterContext>();
-    let active = ctx
-        .as_ref()
-        .map(|c| c.path == href)
-        .unwrap_or(false);
+    let active = ctx.as_ref().map(|c| c.path == href).unwrap_or(false);
     let style = if active { active_style } else { inactive_style };
 
     let navigate = ctx.as_ref().map(|c| c.navigate.clone());
@@ -87,5 +86,3 @@ pub fn nav_link(
     }
     builder.child(child).build()
 }
-
-

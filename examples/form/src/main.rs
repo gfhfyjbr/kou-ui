@@ -66,34 +66,28 @@ fn form_app() -> Element {
         .role(Role::Form)
         .aria_label("Registration form")
         .child(
-            div()
-                .style(Style::flex_col())
-                .child(text("Name:"))
-                .child(
-                    input()
-                        .text()
-                        .placeholder("Your name")
-                        .value((*name).clone())
-                        .on(EventKind::Input, on_name_input)
-                        .on_key_down(on_field_keys.clone())
-                        .aria_label("Name")
-                        .aria_required(true),
-                ),
+            div().style(Style::flex_col()).child(text("Name:")).child(
+                input()
+                    .text()
+                    .placeholder("Your name")
+                    .value((*name).clone())
+                    .on(EventKind::Input, on_name_input)
+                    .on_key_down(on_field_keys.clone())
+                    .aria_label("Name")
+                    .aria_required(true),
+            ),
         )
         .child(
-            div()
-                .style(Style::flex_col())
-                .child(text("Email:"))
-                .child(
-                    input()
-                        .email()
-                        .placeholder("[email protected]")
-                        .value((*email).clone())
-                        .on(EventKind::Input, on_email_input)
-                        .on_key_down(on_field_keys.clone())
-                        .aria_label("Email")
-                        .aria_required(true),
-                ),
+            div().style(Style::flex_col()).child(text("Email:")).child(
+                input()
+                    .email()
+                    .placeholder("[email protected]")
+                    .value((*email).clone())
+                    .on(EventKind::Input, on_email_input)
+                    .on_key_down(on_field_keys.clone())
+                    .aria_label("Email")
+                    .aria_required(true),
+            ),
         )
         .child(
             div()

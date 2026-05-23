@@ -47,9 +47,7 @@ impl Params {
 
     /// Iterate `(name, value)` pairs in insertion order.
     pub fn iter(&self) -> impl Iterator<Item = (&str, &str)> {
-        self.pairs
-            .iter()
-            .map(|(k, v)| (k.as_str(), v.as_str()))
+        self.pairs.iter().map(|(k, v)| (k.as_str(), v.as_str()))
     }
 
     /// Number of parameter bindings.
@@ -280,9 +278,6 @@ mod tests {
     fn params_preserves_insertion_order() {
         let p = match_path("/:a/:b/:c", "/1/2/3").unwrap();
         let collected: Vec<_> = p.iter().collect();
-        assert_eq!(
-            collected,
-            vec![("a", "1"), ("b", "2"), ("c", "3")],
-        );
+        assert_eq!(collected, vec![("a", "1"), ("b", "2"), ("c", "3")],);
     }
 }

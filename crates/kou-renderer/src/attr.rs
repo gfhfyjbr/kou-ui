@@ -512,9 +512,9 @@ impl AttrName {
         match self {
             AttrName::Value | AttrName::Checked | AttrName::Selected => PropMode::PropertyVolatile,
             AttrName::Indeterminate => PropMode::Property,
-            AttrName::DefaultValue
-            | AttrName::DefaultChecked
-            | AttrName::DefaultSelected => PropMode::Attribute,
+            AttrName::DefaultValue | AttrName::DefaultChecked | AttrName::DefaultSelected => {
+                PropMode::Attribute
+            }
             _ => PropMode::Auto,
         }
     }

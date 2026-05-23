@@ -62,11 +62,12 @@ fn counter_click_increments_displayed_value() {
     let initial_muts = rec.renderer_mut().take_mutations();
     let button_id = find_click_target(&initial_muts).expect("button must have a click listener");
 
-    rec.renderer_mut().push_event(DomEvent::Click(ClickEvent::new(
-        button_id,
-        MouseButton::Left,
-        Modifiers::empty(),
-    )));
+    rec.renderer_mut()
+        .push_event(DomEvent::Click(ClickEvent::new(
+            button_id,
+            MouseButton::Left,
+            Modifiers::empty(),
+        )));
 
     let did_work = rec.tick();
     assert!(did_work, "tick must do work after a click event");
@@ -89,11 +90,12 @@ fn counter_two_clicks_accumulate() {
     let button_id = find_click_target(&initial_muts).unwrap();
 
     for _ in 0..2 {
-        rec.renderer_mut().push_event(DomEvent::Click(ClickEvent::new(
-            button_id,
-            MouseButton::Left,
-            Modifiers::empty(),
-        )));
+        rec.renderer_mut()
+            .push_event(DomEvent::Click(ClickEvent::new(
+                button_id,
+                MouseButton::Left,
+                Modifiers::empty(),
+            )));
         rec.tick();
     }
 

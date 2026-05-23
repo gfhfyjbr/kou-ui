@@ -14,11 +14,13 @@ struct Theme {
 }
 
 fn click(reconciler: &mut Reconciler<NoOpRenderer>, target: HostId) {
-    reconciler.renderer_mut().push_event(DomEvent::Click(ClickEvent::new(
-        target,
-        MouseButton::Left,
-        Modifiers::empty(),
-    )));
+    reconciler
+        .renderer_mut()
+        .push_event(DomEvent::Click(ClickEvent::new(
+            target,
+            MouseButton::Left,
+            Modifiers::empty(),
+        )));
     reconciler.tick();
 }
 
@@ -70,7 +72,11 @@ fn use_context_returns_provided_value() {
 
     let mut reconciler = Reconciler::new(NoOpRenderer::new());
     reconciler.mount(component(app));
-    assert_eq!(observed.get(), "red", "consumer must see the provided theme");
+    assert_eq!(
+        observed.get(),
+        "red",
+        "consumer must see the provided theme"
+    );
 }
 
 #[test]

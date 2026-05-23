@@ -66,8 +66,6 @@ pub fn use_can_forward() -> bool {
 
 fn expect_router(hook: &str) -> RouterContext {
     use_router().unwrap_or_else(|| {
-        panic!(
-            "{hook} called outside <Router> — wrap the subtree in `Router::new(...).build()`",
-        )
+        panic!("{hook} called outside <Router> — wrap the subtree in `Router::new(...).build()`",)
     })
 }

@@ -14,10 +14,10 @@ use std::borrow::Cow;
 use kou_events::EventKind;
 use kou_style::Style;
 
-use crate::attr::{AttrName};
-use crate::value::AttrValue;
-use crate::tag::ElementTag;
 use crate::HostId;
+use crate::attr::AttrName;
+use crate::tag::ElementTag;
+use crate::value::AttrValue;
 
 /// Reconciler-allocated identifier of a captured DOM ref. Distinct from a
 /// host node id so the same node can be republished under different refs

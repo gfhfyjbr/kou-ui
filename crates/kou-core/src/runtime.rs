@@ -155,7 +155,9 @@ impl Runtime {
     /// Enqueue a state update, applying [`current_lane`] to it.
     pub fn enqueue_update(&mut self, update: PendingUpdate) {
         let PendingUpdate {
-            scope, lane: lane_hint, ..
+            scope,
+            lane: lane_hint,
+            ..
         } = &update;
         let scope = *scope;
         let lane = if lane_hint.is_empty() {
@@ -219,16 +221,12 @@ impl Runtime {
 
     /// Has any scope a pending blocking lane?
     pub fn has_blocking_work(&self) -> bool {
-        self.pending_lanes
-            .values()
-            .any(|lane| lane.is_blocking())
+        self.pending_lanes.values().any(|lane| lane.is_blocking())
     }
 
     /// Has any scope a pending concurrent lane?
     pub fn has_concurrent_work(&self) -> bool {
-        self.pending_lanes
-            .values()
-            .any(|lane| lane.is_concurrent())
+        self.pending_lanes.values().any(|lane| lane.is_concurrent())
     }
 
     pub fn hooks_mut(&mut self, id: ScopeId) -> Option<&mut HookStorage> {

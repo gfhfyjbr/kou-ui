@@ -103,9 +103,10 @@ fn keyed_reorder_preserves_host_ids() {
 
     // At least one InsertBefore / AppendChild was emitted for the reorder.
     assert!(
-        mutations
-            .iter()
-            .any(|m| matches!(m, Mutation::InsertBefore { .. } | Mutation::AppendChild { .. })),
+        mutations.iter().any(|m| matches!(
+            m,
+            Mutation::InsertBefore { .. } | Mutation::AppendChild { .. }
+        )),
         "expected positional mutations, got {mutations:#?}",
     );
 

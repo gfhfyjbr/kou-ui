@@ -157,12 +157,7 @@ where
         }
     }
 
-    fn swap_node_ref(
-        &mut self,
-        id: FiberId,
-        host: Option<HostId>,
-        new_node_ref: Option<NodeRef>,
-    ) {
+    fn swap_node_ref(&mut self, id: FiberId, host: Option<HostId>, new_node_ref: Option<NodeRef>) {
         let old_node_ref = match &self.arena[id].kind {
             FiberKind::Host { node_ref, .. } => node_ref.clone(),
             _ => None,

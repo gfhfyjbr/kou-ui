@@ -40,13 +40,13 @@ pub use dimension::{CalcExpr, Dimension, DimensionAuto};
 pub use edges::{Edges, EdgesAuto, EdgesF32, GapSize};
 pub use enums::{
     AlignContent, AlignItems, AlignSelf, Appearance, AspectRatio, BorderCollapse, BoxSizing,
-    BreakBetween, BreakInside, CaptionSide, Clear, ColumnFill, ColumnSpan, Contain, ContainerType,
-    ContentVisibility, Display, EmptyCells, FieldSizing, FlexDirection, FlexWrap, Float,
-    ForcedColorAdjust, ImageRendering, Isolation, JustifyContent, JustifyItems, JustifySelf,
-    ListStylePosition, ListStyleType, Mask, ClipPath, ObjectFit, Overflow, OverflowAnchor,
-    OverflowAxis, OverscrollBehavior, Position, PrintColorAdjust, Resize, ScrollBehavior,
-    ScrollSnapAlign, ScrollSnapStop, ScrollSnapType, ScrollbarColor, ScrollbarGutter,
-    ScrollbarWidth, TableLayout, Visibility,
+    BreakBetween, BreakInside, CaptionSide, Clear, ClipPath, ColumnFill, ColumnSpan, Contain,
+    ContainerType, ContentVisibility, Display, EmptyCells, FieldSizing, FlexDirection, FlexWrap,
+    Float, ForcedColorAdjust, ImageRendering, Isolation, JustifyContent, JustifyItems, JustifySelf,
+    ListStylePosition, ListStyleType, Mask, ObjectFit, Overflow, OverflowAnchor, OverflowAxis,
+    OverscrollBehavior, Position, PrintColorAdjust, Resize, ScrollBehavior, ScrollSnapAlign,
+    ScrollSnapStop, ScrollSnapType, ScrollbarColor, ScrollbarGutter, ScrollbarWidth, TableLayout,
+    Visibility,
 };
 pub use filter::FilterFunction;
 pub use grid::{GridAutoFlow, GridLine, TrackList, TrackSize};

@@ -721,7 +721,12 @@ pub fn text(s: impl Into<String>) -> Element {
 }
 
 pub fn fragment(children: impl IntoIterator<Item = impl IntoElement>) -> Element {
-    Element::Fragment(children.into_iter().map(IntoElement::into_element).collect())
+    Element::Fragment(
+        children
+            .into_iter()
+            .map(IntoElement::into_element)
+            .collect(),
+    )
 }
 
 pub fn comment(s: impl Into<String>) -> Element {
@@ -734,7 +739,10 @@ pub fn portal(
 ) -> Element {
     Element::Portal {
         target,
-        children: children.into_iter().map(IntoElement::into_element).collect(),
+        children: children
+            .into_iter()
+            .map(IntoElement::into_element)
+            .collect(),
     }
 }
 

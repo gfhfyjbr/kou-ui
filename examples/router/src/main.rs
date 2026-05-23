@@ -248,9 +248,7 @@ fn about_page() -> Element {
             .style(Style::flex_col().gap(1.0))
             .child(text("About"))
             .child(text(""))
-            .child(text(
-                "This page is rendered when the path matches /about.",
-            ))
+            .child(text("This page is rendered when the path matches /about."))
             .child(text(
                 "The same Router instance hosts every page — only the body swaps.",
             ))

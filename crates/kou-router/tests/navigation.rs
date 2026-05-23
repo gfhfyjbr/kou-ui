@@ -103,8 +103,7 @@ fn link_click_with_params_captures_id() {
     let mut reconciler = Reconciler::new(NoOpRenderer::new());
     reconciler.mount(component(router_app));
     let initial = reconciler.renderer_mut().take_mutations();
-    let profile_target =
-        nth_click_target(&initial, 2).expect("second link must register a click");
+    let profile_target = nth_click_target(&initial, 2).expect("second link must register a click");
     click(&mut reconciler, profile_target);
 
     let after_click = reconciler.renderer_mut().take_mutations();

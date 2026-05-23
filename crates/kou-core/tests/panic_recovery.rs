@@ -24,9 +24,10 @@ fn panicking_component_yields_empty_fragment_and_sets_flag() {
     // No host nodes were created — boom returned an empty fragment.
     let mutations = reconciler.renderer_mut().take_mutations();
     assert!(
-        !mutations
-            .iter()
-            .any(|m| matches!(m, Mutation::CreateElement { .. } | Mutation::CreateText { .. })),
+        !mutations.iter().any(|m| matches!(
+            m,
+            Mutation::CreateElement { .. } | Mutation::CreateText { .. }
+        )),
         "panicking render must not emit host mutations: {mutations:#?}",
     );
 

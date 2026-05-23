@@ -8,17 +8,17 @@ use crate::dimension::Dimension;
 #[derive(Copy, Clone, Debug, PartialEq, Default)]
 #[non_exhaustive]
 pub enum FontWeight {
-    Thin,        // 100
-    ExtraLight,  // 200
-    Light,       // 300
+    Thin,       // 100
+    ExtraLight, // 200
+    Light,      // 300
     #[default]
-    Normal,      // 400
-    Medium,      // 500
-    SemiBold,    // 600
-    Bold,        // 700
-    ExtraBold,   // 800
-    Black,       // 900
-    ExtraBlack,  // 950
+    Normal, // 400
+    Medium,     // 500
+    SemiBold,   // 600
+    Bold,       // 700
+    ExtraBold,  // 800
+    Black,      // 900
+    ExtraBlack, // 950
     Weight(u16),
     Bolder,
     Lighter,

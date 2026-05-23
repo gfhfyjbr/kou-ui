@@ -183,13 +183,19 @@ where
             // Comments materialise as text nodes at the host level — they
             // can update in place against an existing `Text` fiber.
             (FiberKind::Text { .. }, Element::Comment(_)) => true,
-            (FiberKind::Component { type_id: stored, .. }, Element::Component(component)) => {
-                *stored == component.type_id
-            }
+            (
+                FiberKind::Component {
+                    type_id: stored, ..
+                },
+                Element::Component(component),
+            ) => *stored == component.type_id,
             (FiberKind::Fragment, Element::Fragment(_)) => true,
-            (FiberKind::Context { type_id: stored, .. }, Element::Context(context)) => {
-                *stored == context.type_id
-            }
+            (
+                FiberKind::Context {
+                    type_id: stored, ..
+                },
+                Element::Context(context),
+            ) => *stored == context.type_id,
             _ => false,
         }
     }

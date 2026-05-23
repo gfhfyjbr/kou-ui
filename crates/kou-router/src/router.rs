@@ -255,5 +255,3 @@ macro_rules! routes {
         __ROUTES
     }};
 }
-
-

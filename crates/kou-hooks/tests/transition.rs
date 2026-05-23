@@ -48,16 +48,20 @@ fn use_transition_flips_pending_around_concurrent_drain() {
     assert!(!IS_PENDING.with(|c| c.get()));
     assert_eq!(RENDER_COUNT.with(|c| c.get()), 1);
 
-    let start = START.with(|c| {
-        let v = c.take();
-        c.set(v.clone());
-        v
-    }).unwrap();
-    let setter = SET_VALUE.with(|c| {
-        let v = c.take();
-        c.set(v.clone());
-        v
-    }).unwrap();
+    let start = START
+        .with(|c| {
+            let v = c.take();
+            c.set(v.clone());
+            v
+        })
+        .unwrap();
+    let setter = SET_VALUE
+        .with(|c| {
+            let v = c.take();
+            c.set(v.clone());
+            v
+        })
+        .unwrap();
 
     // Fire start.run with a transition-lane setter. The "pending=true" flip
     // happens on the sync lane, so the next `tick` shows pending=true even
@@ -100,11 +104,13 @@ fn use_deferred_value_lags_one_transition_behind() {
     assert_eq!(RENDER_COUNT.with(|c| c.get()), 1);
     assert_eq!(LAST_DEFERRED.with(|c| c.get()), 0);
 
-    let setter = SET_VALUE.with(|c| {
-        let v = c.take();
-        c.set(v.clone());
-        v
-    }).unwrap();
+    let setter = SET_VALUE
+        .with(|c| {
+            let v = c.take();
+            c.set(v.clone());
+            v
+        })
+        .unwrap();
 
     // Bump the live value on the DEFAULT lane: blocking re-render shows
     // the new value=1 but deferred still reads 0 because the catch-up was

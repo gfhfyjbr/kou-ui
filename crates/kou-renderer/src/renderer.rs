@@ -4,8 +4,8 @@
 
 use kou_events::DomEvent;
 
-use crate::mutation::Mutation;
 use crate::HostId;
+use crate::mutation::Mutation;
 
 /// Sink the renderer pushes synthesized events into. The reconciler hands a
 /// fresh sink on every `poll_events` call.
