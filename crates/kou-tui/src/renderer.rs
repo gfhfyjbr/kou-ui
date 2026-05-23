@@ -701,6 +701,23 @@ impl TuiRenderer {
             );
         }
 
+        // ── pixmap attachment ────────────────────────────────────
+        //
+        // A node carrying a `crate::pixmap::Pixmap` via the
+        // `PIXMAP_ATTR_NAME` attribute opts into direct-to-buffer
+        // raster output. We paint the whole node rect with cell-level
+        // writes — bypassing taffy text measurement, font caches, and
+        // child reconciliation — and then short-circuit: text /
+        // tag-specific decor / children would only overdraw the
+        // bitmap and (for a kou-video player) defeat the entire
+        // point of using a pixmap.
+        if let Some(AttrValue::Any(rc)) = node.attrs.get(&AttrName::Custom(crate::pixmap::PIXMAP_ATTR_NAME))
+            && let Some(pix) = rc.as_any().downcast_ref::<crate::pixmap::Pixmap>()
+        {
+            paint_pixmap(pix, x as i32, y as i32, w as i32, h as i32, buf);
+            return;
+        }
+
         // ── text (only for actual text nodes) ────────────────────
         if let Some(text) = &node.text {
             let fg = scale_alpha(
@@ -3111,6 +3128,145 @@ where
         }
     }
     reconciler.renderer_mut().shutdown()
+}
+
+// ── Pixmap painting ────────────────────────────────────────────────────────
+//
+// Direct-to-buffer rasteriser for nodes carrying a `crate::pixmap::Pixmap`
+// attachment. Replaces the "thousands of `<span>` runs per frame" path you'd
+// otherwise need to colour a video frame — one `SetAttribute` mutation per
+// frame, one pass over the node's layout rect, done.
+
+fn paint_pixmap(pix: &crate::pixmap::Pixmap, x: i32, y: i32, w: i32, h: i32, buf: &mut TermBuffer) {
+    if w <= 0 || h <= 0 || pix.width == 0 || pix.height == 0 {
+        return;
+    }
+    match pix.mode {
+        crate::pixmap::PixmapMode::HalfBlock => paint_pixmap_half_block(pix, x, y, w, h, buf),
+        crate::pixmap::PixmapMode::AsciiGradient => paint_pixmap_ascii(pix, x, y, w, h, buf, false),
+        crate::pixmap::PixmapMode::ColoredAscii => paint_pixmap_ascii(pix, x, y, w, h, buf, true),
+    }
+}
+
+fn paint_pixmap_half_block(
+    pix: &crate::pixmap::Pixmap,
+    x: i32,
+    y: i32,
+    w: i32,
+    h: i32,
+    buf: &mut TermBuffer,
+) {
+    let cols = w as u32;
+    let rows = h as u32;
+    // Two pixel rows per terminal row; scale source → target via
+    // nearest-neighbour sampling.
+    let sx = pix.width as f32 / cols.max(1) as f32;
+    let sy = pix.height as f32 / (rows * 2).max(1) as f32;
+    let max_px = pix.width.saturating_sub(1);
+    let max_py = pix.height.saturating_sub(1);
+    let mask = pix.quantize_mask();
+
+    for cy in 0..rows {
+        for cx in 0..cols {
+            let px = ((cx as f32 * sx) as u32).min(max_px);
+            let py_top = (((cy * 2) as f32 * sy) as u32).min(max_py);
+            let py_bot = (((cy * 2 + 1) as f32 * sy) as u32).min(max_py);
+            let top = quantise_pixel(pix.pixel(px, py_top), mask);
+            let bot = quantise_pixel(pix.pixel(px, py_bot), mask);
+            let (ch, fg, bg) = classify_half(top, bot);
+            if let Some(cell) = buf.cell_mut(x + cx as i32, y + cy as i32) {
+                cell.ch = ch;
+                cell.fg = fg;
+                cell.bg = bg;
+            }
+        }
+    }
+}
+
+fn paint_pixmap_ascii(
+    pix: &crate::pixmap::Pixmap,
+    x: i32,
+    y: i32,
+    w: i32,
+    h: i32,
+    buf: &mut TermBuffer,
+    colored: bool,
+) {
+    let cols = w as u32;
+    let rows = h as u32;
+    let sx = pix.width as f32 / cols.max(1) as f32;
+    let sy = pix.height as f32 / rows.max(1) as f32;
+    let max_px = pix.width.saturating_sub(1);
+    let max_py = pix.height.saturating_sub(1);
+    let ramp: Vec<char> = pix.ascii_ramp.chars().collect();
+    let mask = pix.quantize_mask();
+
+    for cy in 0..rows {
+        for cx in 0..cols {
+            let px = ((cx as f32 * sx) as u32).min(max_px);
+            let py = ((cy as f32 * sy) as u32).min(max_py);
+            // For the monochrome ramp luma uses the *un*-quantised
+            // pixel so banding doesn't bleed into the glyph choice —
+            // only the colour writes get quantised.
+            let pixel = pix.pixel(px, py);
+            let lum = if pixel[3] == 0 {
+                0
+            } else {
+                rec601_luma(pixel[0], pixel[1], pixel[2])
+            };
+            let ch = ramp_glyph(&ramp, lum);
+            let fg = if colored {
+                let q = quantise_pixel(pixel, mask);
+                Color::rgb(q[0], q[1], q[2])
+            } else {
+                Color::WHITE
+            };
+            if let Some(cell) = buf.cell_mut(x + cx as i32, y + cy as i32) {
+                cell.ch = ch;
+                cell.fg = fg;
+                cell.bg = Color::BLACK;
+            }
+        }
+    }
+}
+
+#[inline]
+fn quantise_pixel(p: [u8; 4], mask: u8) -> [u8; 4] {
+    // Mask only the colour channels; alpha keeps its full resolution
+    // so transparent halves stay transparent (the classifier reads
+    // alpha == 0 to pick `' '` vs `▀`).
+    [p[0] & mask, p[1] & mask, p[2] & mask, p[3]]
+}
+
+fn classify_half(top: [u8; 4], bot: [u8; 4]) -> (char, Color, Color) {
+    let top_on = top[3] > 0;
+    let bot_on = bot[3] > 0;
+    let tc = Color::rgb(top[0], top[1], top[2]);
+    let bc = Color::rgb(bot[0], bot[1], bot[2]);
+    // Rule for transparent halves: fall back to opaque black so the
+    // previous frame doesn't bleed through (`flush_diff` reads
+    // `(ch, fg, bg)` and treats unchanged cells as no-op).
+    match (top_on, bot_on) {
+        (true, true) => ('▀', tc, bc),
+        (true, false) => ('▀', tc, Color::BLACK),
+        (false, true) => ('▄', bc, Color::BLACK),
+        (false, false) => (' ', Color::BLACK, Color::BLACK),
+    }
+}
+
+#[inline]
+fn rec601_luma(r: u8, g: u8, b: u8) -> u8 {
+    let y = 0.299 * r as f32 + 0.587 * g as f32 + 0.114 * b as f32;
+    y.clamp(0.0, 255.0) as u8
+}
+
+#[inline]
+fn ramp_glyph(ramp: &[char], luma: u8) -> char {
+    if ramp.is_empty() {
+        return ' ';
+    }
+    let idx = (luma as usize * (ramp.len() - 1)) / 255;
+    ramp[idx]
 }
 
 /// Restore terminal on panic so the user gets a usable shell back.

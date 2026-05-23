@@ -11,9 +11,11 @@
 #![deny(missing_debug_implementations)]
 
 pub mod font;
+pub mod pixmap;
 mod renderer;
 mod scheduler;
 
+pub use pixmap::{PIXMAP_ATTR_NAME, Pixmap, PixmapMode};
 pub use renderer::{LaunchError, LaunchOptions, TuiRenderer, launch, launch_with_options};
 pub use scheduler::TuiHostRuntime;
 
