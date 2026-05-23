@@ -159,27 +159,23 @@ where
     /// Scopes that don't fit into the budget remain in the runtime's
     /// `pending_lanes` map and will be picked up by the next call.
     pub fn tick_concurrent(&mut self, budget: WorkBudget) -> bool {
-        if !self
-            .runtime
-            .inner
-            .borrow()
-            .has_concurrent_work()
-        {
+        if !self.runtime.inner.borrow().has_concurrent_work() {
             return false;
         }
         with_lane(Lane::TRANSITION, || {
-            // Apply queued updates first so the upcoming re-renders see the
-            // freshest state.
-            self.runtime
-                .inner
-                .borrow_mut()
-                .drain_updates_for_lanes(Lane::CONCURRENT);
-
             let mut did_work = false;
             loop {
                 if budget.should_yield() {
                     break;
                 }
+                // Drain pending updates **before each pop** so chains of
+                // enqueue-during-render (e.g. `use_deferred_value` posting
+                // its catch-up while we render the originating scope) are
+                // applied before the next re-render reads the slot.
+                self.runtime
+                    .inner
+                    .borrow_mut()
+                    .drain_updates_for_lanes(Lane::CONCURRENT);
                 let next = self.runtime.inner.borrow_mut().concurrent_queue.pop();
                 let Some(task) = next else {
                     break;
@@ -294,9 +290,7 @@ where
         self.arena[fiber_id].flags |= flag;
         let mut current = self.arena[fiber_id].parent;
         while let Some(parent) = current {
-            let already_marked = self.arena[parent]
-                .flags
-                .contains(FiberFlags::SUBTREE_DIRTY);
+            let already_marked = self.arena[parent].flags.contains(FiberFlags::SUBTREE_DIRTY);
             self.arena[parent].flags |= FiberFlags::SUBTREE_DIRTY;
             if already_marked {
                 break;
