@@ -374,9 +374,7 @@ impl TuiRenderer {
             return Ok(());
         }
         let (cols, rows) = terminal::size().unwrap_or((80, 24));
-        let root_style = Style::flex_col()
-            .width(cols as f32)
-            .height(rows as f32);
+        let root_style = Style::flex_col().width(cols as f32).height(rows as f32);
 
         let tnode = self
             .taffy
@@ -711,7 +709,9 @@ impl TuiRenderer {
         // tag-specific decor / children would only overdraw the
         // bitmap and (for a kou-video player) defeat the entire
         // point of using a pixmap.
-        if let Some(AttrValue::Any(rc)) = node.attrs.get(&AttrName::Custom(crate::pixmap::PIXMAP_ATTR_NAME))
+        if let Some(AttrValue::Any(rc)) = node
+            .attrs
+            .get(&AttrName::Custom(crate::pixmap::PIXMAP_ATTR_NAME))
             && let Some(pix) = rc.as_any().downcast_ref::<crate::pixmap::Pixmap>()
         {
             paint_pixmap(pix, x as i32, y as i32, w as i32, h as i32, buf);
@@ -3194,29 +3194,34 @@ fn paint_pixmap_ascii(
 ) {
     let cols = w as u32;
     let rows = h as u32;
-    let sx = pix.width as f32 / cols.max(1) as f32;
-    let sy = pix.height as f32 / rows.max(1) as f32;
-    let max_px = pix.width.saturating_sub(1);
-    let max_py = pix.height.saturating_sub(1);
+    if cols == 0 || rows == 0 {
+        return;
+    }
     let ramp: Vec<char> = pix.ascii_ramp.chars().collect();
     let mask = pix.quantize_mask();
 
     for cy in 0..rows {
+        let (y_start, y_end) = cell_span(cy, rows, pix.height);
         for cx in 0..cols {
-            let px = ((cx as f32 * sx) as u32).min(max_px);
-            let py = ((cy as f32 * sy) as u32).min(max_py);
-            // For the monochrome ramp luma uses the *un*-quantised
-            // pixel so banding doesn't bleed into the glyph choice —
-            // only the colour writes get quantised.
-            let pixel = pix.pixel(px, py);
-            let lum = if pixel[3] == 0 {
+            let (x_start, x_end) = cell_span(cx, cols, pix.width);
+            // Average over every source pixel that falls inside the
+            // cell instead of point-sampling its top-left corner —
+            // otherwise downscaling a high-resolution frame to a small
+            // cell grid throws away ~99% of the colour information and
+            // produces obvious banding next to half-block mode (which
+            // packs two pixels per row and so loses far less on the
+            // same downscale ratio).
+            let mean = block_mean_rgba(pix, x_start, x_end, y_start, y_end);
+            // Glyph picked from the averaged luma — keeps the ramp
+            // stable when adjacent source pixels disagree.
+            let lum = if mean[3] == 0 {
                 0
             } else {
-                rec601_luma(pixel[0], pixel[1], pixel[2])
+                rec601_luma(mean[0], mean[1], mean[2])
             };
             let ch = ramp_glyph(&ramp, lum);
             let fg = if colored {
-                let q = quantise_pixel(pixel, mask);
+                let q = quantise_pixel(mean, mask);
                 Color::rgb(q[0], q[1], q[2])
             } else {
                 Color::WHITE
@@ -3228,6 +3233,67 @@ fn paint_pixmap_ascii(
             }
         }
     }
+}
+
+/// Integer span `[start, end)` of source pixels covered by cell `cell_index`
+/// when `src_size` pixels are mapped onto `cell_count` cells.
+///
+/// Always returns a non-empty span (`end > start`) — when the source is
+/// smaller than the cell grid (upscale) `end` is clamped to `start + 1`
+/// so each cell still samples at least one pixel.
+#[inline]
+fn cell_span(cell_index: u32, cell_count: u32, src_size: u32) -> (u32, u32) {
+    if src_size == 0 {
+        return (0, 0);
+    }
+    let start = (cell_index as u64 * src_size as u64 / cell_count as u64) as u32;
+    let end = ((cell_index as u64 + 1) * src_size as u64 / cell_count as u64) as u32;
+    let end = end.max(start + 1).min(src_size);
+    (start, end)
+}
+
+/// Mean RGBA over a rectangular block of source pixels.
+///
+/// Colour channels are averaged only over **opaque** pixels so a few
+/// transparent samples on the edge of a sprite don't drag the visible
+/// colour toward black. Alpha is averaged across the whole block so a
+/// half-transparent cell still reads as half-transparent for the glyph
+/// picker.
+#[inline]
+fn block_mean_rgba(
+    pix: &crate::pixmap::Pixmap,
+    x_start: u32,
+    x_end: u32,
+    y_start: u32,
+    y_end: u32,
+) -> [u8; 4] {
+    let mut r_sum: u32 = 0;
+    let mut g_sum: u32 = 0;
+    let mut b_sum: u32 = 0;
+    let mut a_sum: u32 = 0;
+    let mut opaque: u32 = 0;
+    let total = (y_end - y_start) * (x_end - x_start);
+    for py in y_start..y_end {
+        for px in x_start..x_end {
+            let pixel = pix.pixel(px, py);
+            a_sum += pixel[3] as u32;
+            if pixel[3] > 0 {
+                r_sum += pixel[0] as u32;
+                g_sum += pixel[1] as u32;
+                b_sum += pixel[2] as u32;
+                opaque += 1;
+            }
+        }
+    }
+    if opaque == 0 {
+        return [0, 0, 0, 0];
+    }
+    [
+        (r_sum / opaque) as u8,
+        (g_sum / opaque) as u8,
+        (b_sum / opaque) as u8,
+        (a_sum / total.max(1)) as u8,
+    ]
 }
 
 #[inline]
