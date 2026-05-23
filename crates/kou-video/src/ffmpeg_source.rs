@@ -1,0 +1,201 @@
+//! `FfmpegSource` — decode any container/codec FFmpeg understands.
+//!
+//! Enable the `ffmpeg` Cargo feature to pull this in. The source is a
+//! thin wrapper around `ffmpeg-next`: open a file, find the best video
+//! stream, configure an RGBA scaler at the source resolution, then
+//! produce one [`Frame`] per `next_frame()` call by pulling packets
+//! and pumping the decoder until it yields a picture.
+//!
+//! Unlike [`GifSource`](crate::gif_source::GifSource), this one
+//! **streams** — no `Vec<Frame>` cache. `reset()` re-opens the file
+//! from scratch (FFmpeg seek-to-start is reliable for local files but
+//! fragile for live streams, so we use the heaviest hammer).
+
+use std::error::Error;
+use std::fmt;
+use std::path::{Path, PathBuf};
+
+use ffmpeg_next as ffmpeg;
+use ffmpeg::format::{Pixel, input};
+use ffmpeg::media::Type;
+use ffmpeg::software::scaling::{Context as Scaler, Flags};
+use ffmpeg::util::frame::video::Video as FfVideo;
+
+use crate::frame::Frame;
+use crate::source::VideoSource;
+
+#[derive(Debug)]
+pub struct FfmpegError(pub ffmpeg::Error);
+
+impl fmt::Display for FfmpegError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "ffmpeg error: {}", self.0)
+    }
+}
+
+impl Error for FfmpegError {}
+
+impl From<ffmpeg::Error> for FfmpegError {
+    fn from(e: ffmpeg::Error) -> Self {
+        Self(e)
+    }
+}
+
+struct DecoderState {
+    ictx: ffmpeg::format::context::Input,
+    decoder: ffmpeg::decoder::Video,
+    scaler: Scaler,
+    stream_index: usize,
+    eof: bool,
+}
+
+pub struct FfmpegSource {
+    path: PathBuf,
+    width: u32,
+    height: u32,
+    delay_ms: u32,
+    state: DecoderState,
+}
+
+impl fmt::Debug for FfmpegSource {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("FfmpegSource")
+            .field("path", &self.path)
+            .field("width", &self.width)
+            .field("height", &self.height)
+            .field("delay_ms", &self.delay_ms)
+            .finish_non_exhaustive()
+    }
+}
+
+impl FfmpegSource {
+    pub fn open(path: impl AsRef<Path>) -> Result<Self, FfmpegError> {
+        // `ffmpeg::init()` is idempotent and the docs explicitly
+        // recommend calling it at every entry point.
+        ffmpeg::init()?;
+
+        let path: PathBuf = path.as_ref().to_path_buf();
+        let state = Self::build_state(&path)?;
+        let width = state.decoder.width();
+        let height = state.decoder.height();
+        // Derive a per-frame delay from the average frame rate. This is
+        // a hint only — the player honours `Fps::Native` by reading
+        // each frame's delay_ms.
+        let avg_fps = {
+            let stream = state.ictx.stream(state.stream_index).unwrap();
+            let r = stream.avg_frame_rate();
+            if r.numerator() > 0 && r.denominator() > 0 {
+                r.numerator() as f64 / r.denominator() as f64
+            } else {
+                30.0
+            }
+        };
+        let delay_ms = (1000.0 / avg_fps.max(1.0)).round() as u32;
+
+        Ok(Self {
+            path,
+            width,
+            height,
+            delay_ms,
+            state,
+        })
+    }
+
+    fn build_state(path: &Path) -> Result<DecoderState, FfmpegError> {
+        let ictx = input(&path).map_err(FfmpegError)?;
+        let stream = ictx
+            .streams()
+            .best(Type::Video)
+            .ok_or_else(|| FfmpegError(ffmpeg::Error::StreamNotFound))?;
+        let stream_index = stream.index();
+
+        let decoder_ctx =
+            ffmpeg::codec::context::Context::from_parameters(stream.parameters())?;
+        let decoder = decoder_ctx.decoder().video()?;
+
+        let scaler = Scaler::get(
+            decoder.format(),
+            decoder.width(),
+            decoder.height(),
+            Pixel::RGBA,
+            decoder.width(),
+            decoder.height(),
+            Flags::BILINEAR,
+        )?;
+
+        Ok(DecoderState {
+            ictx,
+            decoder,
+            scaler,
+            stream_index,
+            eof: false,
+        })
+    }
+}
+
+impl VideoSource for FfmpegSource {
+    fn dimensions(&self) -> (u32, u32) {
+        (self.width, self.height)
+    }
+
+    fn next_frame(&mut self) -> Option<Frame> {
+        let st = &mut self.state;
+        let width = self.width;
+        let height = self.height;
+        let delay_ms = self.delay_ms;
+
+        // Pump the decoder until it yields a picture or the stream
+        // genuinely ends. The "send packet → drain frames" cadence
+        // mirrors the canonical `dump-frames` example.
+        loop {
+            let mut decoded = FfVideo::empty();
+            if st.decoder.receive_frame(&mut decoded).is_ok() {
+                let mut rgba = FfVideo::empty();
+                if st.scaler.run(&decoded, &mut rgba).is_err() {
+                    return None;
+                }
+                let stride = rgba.stride(0) as usize;
+                let data = rgba.data(0);
+                let row_bytes = (width as usize) * 4;
+                let mut buf = Vec::with_capacity(row_bytes * height as usize);
+                for y in 0..height as usize {
+                    let off = y * stride;
+                    buf.extend_from_slice(&data[off..off + row_bytes]);
+                }
+                return Some(Frame {
+                    width,
+                    height,
+                    rgba: buf,
+                    delay_ms,
+                });
+            }
+            if st.eof {
+                return None;
+            }
+            // Need more bytes — pull the next packet, or flush at EOF.
+            let mut sent_any = false;
+            while let Some((stream, packet)) = st.ictx.packets().next() {
+                if stream.index() == st.stream_index {
+                    if st.decoder.send_packet(&packet).is_err() {
+                        return None;
+                    }
+                    sent_any = true;
+                    break;
+                }
+            }
+            if !sent_any {
+                let _ = st.decoder.send_eof();
+                st.eof = true;
+            }
+        }
+    }
+
+    fn reset(&mut self) {
+        // Cheapest reliable rewind: re-open the input. Seeking to PTS 0
+        // works for local files but not network streams, and the
+        // cost is amortised across the loop length so simplicity wins.
+        if let Ok(fresh) = Self::build_state(&self.path) {
+            self.state = fresh;
+        }
+    }
+}

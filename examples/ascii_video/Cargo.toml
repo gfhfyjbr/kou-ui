@@ -1,0 +1,11 @@
+[package]
+name = "ascii_video"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+kou       = { workspace = true, features = ["tui"] }
+kou-video = { workspace = true }
