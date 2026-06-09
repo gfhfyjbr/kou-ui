@@ -25,6 +25,34 @@ pub trait SchedulerRuntime: 'static {
     /// Native: `tokio::spawn` or similar.
     fn request_callback(&self, callback: SchedulerCallback);
 
+    /// Schedule `callback` to run as soon as the host loop turns over
+    /// **at or after** `at`.
+    ///
+    /// Hosts with a real timer queue (TUI's `TuiHostRuntime`, web's
+    /// `setTimeout`) override this so a sleeping event loop wakes exactly
+    /// when the deadline passes instead of polling every frame. The
+    /// default implementation falls back to [`request_callback`]
+    /// (next-turn, ignoring the deadline) — timer hooks built on top of
+    /// this treat such hosts as "no timing facility" and fire early
+    /// rather than spin.
+    ///
+    /// [`request_callback`]: Self::request_callback
+    fn request_callback_at(&self, at: Instant, callback: SchedulerCallback) {
+        let _ = at;
+        self.request_callback(callback);
+    }
+
+    /// Whether [`request_callback`](Self::request_callback) defers the
+    /// callback to a later loop turn (`true`) or invokes it inline
+    /// (`false`, like [`SyncRuntime`]).
+    ///
+    /// Timer hooks check this before arming self-re-scheduling callback
+    /// chains: re-arming on an inline runtime would recurse forever, so
+    /// they degrade to no-ops instead.
+    fn defers_callbacks(&self) -> bool {
+        true
+    }
+
     /// Monotonic timestamp in milliseconds, intended for cheap comparisons
     /// (e.g. `now_ms()` to time-slice the work loop). Default uses a
     /// process-wide `Instant` baseline.
@@ -43,6 +71,10 @@ pub struct SyncRuntime;
 impl SchedulerRuntime for SyncRuntime {
     fn request_callback(&self, callback: SchedulerCallback) {
         callback();
+    }
+
+    fn defers_callbacks(&self) -> bool {
+        false
     }
 }
 

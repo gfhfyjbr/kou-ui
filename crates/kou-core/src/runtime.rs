@@ -118,6 +118,19 @@ impl Runtime {
         self.host_runtime.0.request_callback(callback);
     }
 
+    /// Ask the host to invoke `callback` at or after `at`. Hosts without a
+    /// timer queue fall back to next-tick delivery — see
+    /// [`SchedulerRuntime::request_callback_at`].
+    pub fn request_host_callback_at(&self, at: std::time::Instant, callback: SchedulerCallback) {
+        self.host_runtime.0.request_callback_at(at, callback);
+    }
+
+    /// Whether the installed host runtime defers callbacks to a later loop
+    /// turn — see [`SchedulerRuntime::defers_callbacks`].
+    pub fn host_defers_callbacks(&self) -> bool {
+        self.host_runtime.0.defers_callbacks()
+    }
+
     /// Insert an empty scope and return its id.
     pub fn allocate_scope(&mut self) -> ScopeId {
         self.scopes.insert(ScopeState::new())
@@ -258,6 +271,18 @@ impl RuntimeHandle {
     /// Ask the host to invoke `callback` on its next event-loop turn.
     pub fn request_host_callback(&self, callback: SchedulerCallback) {
         self.inner.borrow().request_host_callback(callback);
+    }
+
+    /// Ask the host to invoke `callback` at or after `at` — see
+    /// [`SchedulerRuntime::request_callback_at`].
+    pub fn request_host_callback_at(&self, at: std::time::Instant, callback: SchedulerCallback) {
+        self.inner.borrow().request_host_callback_at(at, callback);
+    }
+
+    /// Whether the installed host runtime defers callbacks to a later loop
+    /// turn — see [`SchedulerRuntime::defers_callbacks`].
+    pub fn host_defers_callbacks(&self) -> bool {
+        self.inner.borrow().host_defers_callbacks()
     }
 
     /// Enqueue a state update on the current lane (i.e. whatever
