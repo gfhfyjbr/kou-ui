@@ -1,0 +1,21 @@
+[package]
+name = "kou-shader"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "GLSL fragment shaders rendered into the terminal for kou-tui: Shadertoy-style sources, offscreen wgpu pipeline, frames delivered through kou-video's VideoSource."
+
+[dependencies]
+kou-hooks = { workspace = true }
+kou-video = { workspace = true }
+
+# Offscreen GPU rendering. The `glsl` feature pulls in naga's GLSL
+# frontend so user shaders stay plain GLSL (Shadertoy dialect) instead
+# of WGSL.
+wgpu     = { version = "26", features = ["glsl"] }
+pollster = "0.4"
+bytemuck = { version = "1", features = ["derive"] }
+
+thiserror = { workspace = true }

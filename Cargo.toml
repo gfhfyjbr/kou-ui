@@ -14,6 +14,7 @@ members = [
     "crates/kou-web",
     "crates/kou-native",
     "crates/kou-video",
+    "crates/kou-shader",
     "crates/kou-ui",
     "examples/counter",
     "examples/todo",
@@ -22,6 +23,7 @@ members = [
     "examples/concurrent",
     "examples/router",
     "examples/ascii_video",
+    "examples/shader",
 ]
 
 [workspace.package]
@@ -46,6 +48,7 @@ kou-tui      = { path = "crates/kou-tui" }
 kou-web      = { path = "crates/kou-web" }
 kou-native   = { path = "crates/kou-native" }
 kou-video    = { path = "crates/kou-video" }
+kou-shader   = { path = "crates/kou-shader" }
 kou-ui       = { path = "crates/kou-ui" }
 
 # Third-party
