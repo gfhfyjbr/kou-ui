@@ -189,6 +189,7 @@ fn toolbar(
         .child(mode_btn("HALF", RenderMode::HalfBlock))
         .child(mode_btn("ASCII", RenderMode::AsciiGradient))
         .child(mode_btn("COLOR", RenderMode::ColoredAscii))
+        .child(mode_btn("BRAIL", RenderMode::Braille))
         .child(div().style(Style::new().width(2.0)).build())
         .child(qbits_btn("TRUE", 8))
         .child(qbits_btn("Q6", 6))
