@@ -127,29 +127,47 @@ where
     pub fn tick(&mut self) -> bool {
         // 1) drain queued host events: their handlers may call setters.
         //    Sync work happens on `Lane::SYNC` for the duration of dispatch.
+        //
+        //    State updates are committed **between events**, not once per
+        //    batch: a fast typist (or a paste) delivers `a`, `b`, `Enter`
+        //    in one poll, and the `Enter` handler must observe the state
+        //    produced by `a` + `b` — exactly like the browser, where every
+        //    input event is its own task followed by a microtask
+        //    checkpoint. Updates fired by one handler are still batched
+        //    into a single re-render (`rerender_scopes` dedups scopes).
         let mut events: Vec<DomEvent<HostId>> = Vec::new();
         self.renderer.poll_events(&mut events);
         let had_events = !events.is_empty();
+        let mut had_dirty = false;
         if had_events {
             with_lane(Lane::SYNC, || {
                 for event in events {
                     self.dispatch_event(event);
+                    had_dirty |= self.commit_blocking_updates();
                 }
             });
         }
 
-        // 2) apply queued updates whose lane is blocking
+        // 2) apply queued updates whose lane is blocking — covers setters
+        //    fired outside event handlers (timers armed before this tick,
+        //    first-render effects, …).
+        had_dirty |= self.commit_blocking_updates();
+
+        self.flush();
+        had_events || had_dirty
+    }
+
+    /// Drain blocking-lane updates and re-render the affected scopes.
+    /// Returns `true` if any scope was dirty.
+    fn commit_blocking_updates(&mut self) -> bool {
         let dirty = {
             let mut runtime = self.runtime.inner.borrow_mut();
             runtime.drain_updates_for_lanes(Lane::BLOCKING);
             runtime.take_dirty_for_lanes(Lane::BLOCKING)
         };
-
         let had_dirty = !dirty.is_empty();
         self.rerender_scopes(dirty);
-
-        self.flush();
-        had_events || had_dirty
+        had_dirty
     }
 
     /// Drain concurrent lanes ([`Lane::TRANSITION`], [`Lane::IDLE`]) until
