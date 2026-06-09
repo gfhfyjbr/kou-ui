@@ -19,7 +19,8 @@ use std::cell::{Cell, RefCell};
 use std::fmt;
 use std::marker::PhantomData;
 use std::ops::Deref;
-use std::rc::Rc;
+use std::rc::{Rc, Weak};
+use std::time::{Duration, Instant};
 
 use kou_core::{
     Lane, NodeRef, RuntimeHandle, ScopeId, with_active_hooks, with_active_render_data, with_lane,
@@ -453,40 +454,235 @@ where
     });
 }
 
-/// Run `cb` once after `ms` milliseconds.
+/// Shared state behind [`use_timeout`]. Parked in a `use_ref` slot via an
+/// `Rc` so the armed host callback can hold a `Weak` — unmounting the
+/// component drops the slot, the upgrade fails, and the timer is cancelled
+/// for free.
+struct TimeoutState {
+    deadline: Instant,
+    cb: Option<Box<dyn FnOnce()>>,
+    fired: bool,
+    armed: bool,
+}
+
+/// Run `cb` once, `ms` milliseconds after the component first rendered.
 ///
-/// Phase 1.5 stub: the runtime doesn't yet own a scheduler, so this is a
-/// no-op. Phase 3+ will route the registration through
-/// `kou-core`'s runtime so the timeout cancels cleanly on unmount.
-pub fn use_timeout<F>(_ms: u32, _cb: F)
+/// The countdown starts on the first render and is **not** restarted by
+/// re-renders; the stored closure *is* refreshed every render, so when the
+/// timer fires it runs the latest render's capture, not a stale one.
+/// Unmounting before the deadline cancels the timer.
+///
+/// On hosts with a timer queue (TUI) the event loop sleeps until the
+/// deadline — a pending timeout costs one wake-up, not a 60 Hz poll. On
+/// inline hosts without an event loop ([`SyncRuntime`](kou_core::SyncRuntime),
+/// i.e. bare unit tests) there is nowhere to park a timer, so the hook is a
+/// no-op there.
+pub fn use_timeout<F>(ms: u32, cb: F)
 where
     F: FnOnce() + 'static,
 {
-    // TODO Phase 3+: register with the kou-core runtime scheduler.
+    let slot = use_ref(|| {
+        Rc::new(RefCell::new(TimeoutState {
+            deadline: Instant::now() + Duration::from_millis(u64::from(ms)),
+            cb: None,
+            fired: false,
+            armed: false,
+        }))
+    })
+    .get();
+
+    {
+        let mut s = slot.borrow_mut();
+        if !s.fired {
+            s.cb = Some(Box::new(cb));
+        }
+    }
+
+    let need_arm = {
+        let mut s = slot.borrow_mut();
+        let arm = !s.armed;
+        s.armed = true;
+        arm
+    };
+    if need_arm {
+        let runtime = with_active_render_data(|_scope, runtime| runtime.clone());
+        if !runtime.host_defers_callbacks() {
+            return;
+        }
+        let at = slot.borrow().deadline;
+        let weak = Rc::downgrade(&slot);
+        runtime.request_host_callback_at(
+            at,
+            Box::new(move || {
+                let Some(state) = weak.upgrade() else {
+                    return; // component unmounted — timer cancelled
+                };
+                let cb = {
+                    let mut s = state.borrow_mut();
+                    s.fired = true;
+                    s.cb.take()
+                };
+                if let Some(cb) = cb {
+                    cb();
+                }
+            }),
+        );
+    }
 }
 
-/// Run `cb` every `ms` milliseconds.
+/// Shared state behind [`use_interval`] — see [`TimeoutState`] for the
+/// `Rc`-in-`use_ref` / `Weak`-in-callback cancellation scheme.
+struct IntervalState {
+    period: Duration,
+    next_at: Instant,
+    cb: Rc<dyn Fn()>,
+    armed: bool,
+}
+
+/// Run `cb` every `ms` milliseconds until the component unmounts.
 ///
-/// Phase 1.5 stub — see [`use_timeout`].
-pub fn use_interval<F>(_ms: u32, _cb: F)
+/// The first beat lands `ms` after the first render. The closure is
+/// refreshed every render (no stale captures) and a changed `ms` takes
+/// effect from the next beat. When the loop falls behind (long render,
+/// suspended laptop) missed beats are skipped rather than burst-fired.
+///
+/// Same host requirements as [`use_timeout`]: real cadence on hosts with a
+/// timer queue (TUI), no-op on inline test runtimes.
+pub fn use_interval<F>(ms: u32, cb: F)
 where
     F: Fn() + 'static,
 {
-    // TODO Phase 3+: register with the kou-core runtime scheduler.
+    let period = Duration::from_millis(u64::from(ms.max(1)));
+    let cb: Rc<dyn Fn()> = Rc::new(cb);
+    let cb_for_init = cb.clone();
+    let slot = use_ref(|| {
+        Rc::new(RefCell::new(IntervalState {
+            period,
+            next_at: Instant::now() + period,
+            cb: cb_for_init,
+            armed: false,
+        }))
+    })
+    .get();
+
+    {
+        let mut s = slot.borrow_mut();
+        s.period = period;
+        s.cb = cb;
+    }
+
+    let need_arm = {
+        let mut s = slot.borrow_mut();
+        let arm = !s.armed;
+        s.armed = true;
+        arm
+    };
+    if need_arm {
+        let runtime = with_active_render_data(|_scope, runtime| runtime.clone());
+        if !runtime.host_defers_callbacks() {
+            return;
+        }
+        let at = slot.borrow().next_at;
+        arm_interval(&runtime, Rc::downgrade(&slot), at);
+    }
 }
 
-/// Run `cb` on every animation frame, passing the high-resolution timestamp
-/// (DOMHighResTimeStamp, in milliseconds) of the frame.
+/// Park the next interval beat on the host timer queue. Re-arms itself
+/// after every beat; the chain dies when the `Weak` stops upgrading
+/// (component unmounted).
+fn arm_interval(runtime: &RuntimeHandle, state: Weak<RefCell<IntervalState>>, at: Instant) {
+    let chained_runtime = runtime.clone();
+    runtime.request_host_callback_at(
+        at,
+        Box::new(move || {
+            let Some(strong) = state.upgrade() else {
+                return; // component unmounted — interval cancelled
+            };
+            // Clone the callback out so user code runs without the state
+            // borrowed — it may re-render this very component.
+            let cb = strong.borrow().cb.clone();
+            cb();
+            let next = {
+                let mut s = strong.borrow_mut();
+                let now = Instant::now();
+                let mut next = s.next_at + s.period;
+                if next <= now {
+                    next = now + s.period;
+                }
+                s.next_at = next;
+                next
+            };
+            arm_interval(&chained_runtime, state, next);
+        }),
+    );
+}
+
+/// Shared state behind [`use_animation_frame`].
+struct AnimationFrameState {
+    start: Instant,
+    cb: Rc<dyn Fn(f64)>,
+    armed: bool,
+}
+
+/// Run `cb` on every animation frame (every host loop turn, ~16 ms on TUI
+/// with default [`LaunchOptions`](https://docs.rs/kou-tui)), passing the
+/// elapsed time since mount in milliseconds.
 ///
-/// Phase 1.5 stub — full implementation plugs into the platform's
-/// `requestAnimationFrame` / `winit::ControlFlow` in Phase 4.5/6. Prefer
-/// [`use_animation_frame_when`] for the Phase-3 host adapter, which works
-/// on TUI today.
-pub fn use_animation_frame<F>(_cb: F)
+/// Unlike [`use_animation_frame_when`], the loop runs unconditionally from
+/// mount to unmount and does **not** need the callback to update state to
+/// stay alive — the chain re-arms itself directly on the host queue. The
+/// closure is refreshed every render, so it always sees the latest capture.
+/// Prefer [`use_animation_frame_when`] when the animation has an on/off
+/// switch: a parked-but-inactive `use_animation_frame` still wakes the host
+/// loop every frame.
+///
+/// No-op on inline hosts without an event loop (bare unit tests).
+pub fn use_animation_frame<F>(cb: F)
 where
     F: Fn(f64) + 'static,
 {
-    // TODO Phase 4.5/6: hook into platform requestAnimationFrame / winit.
+    let cb: Rc<dyn Fn(f64)> = Rc::new(cb);
+    let cb_for_init = cb.clone();
+    let slot = use_ref(|| {
+        Rc::new(RefCell::new(AnimationFrameState {
+            start: Instant::now(),
+            cb: cb_for_init,
+            armed: false,
+        }))
+    })
+    .get();
+
+    let need_arm = {
+        let mut s = slot.borrow_mut();
+        s.cb = cb;
+        let arm = !s.armed;
+        s.armed = true;
+        arm
+    };
+    if need_arm {
+        let runtime = with_active_render_data(|_scope, runtime| runtime.clone());
+        if !runtime.host_defers_callbacks() {
+            return;
+        }
+        arm_animation_frame(&runtime, Rc::downgrade(&slot));
+    }
+}
+
+/// Request the next animation-frame turn. The chain re-arms itself every
+/// frame and dies when the owning component unmounts.
+fn arm_animation_frame(runtime: &RuntimeHandle, state: Weak<RefCell<AnimationFrameState>>) {
+    let chained_runtime = runtime.clone();
+    runtime.request_host_callback(Box::new(move || {
+        let Some(strong) = state.upgrade() else {
+            return; // component unmounted — frame loop stops
+        };
+        let (cb, elapsed) = {
+            let s = strong.borrow();
+            (s.cb.clone(), s.start.elapsed().as_secs_f64() * 1000.0)
+        };
+        cb(elapsed);
+        arm_animation_frame(&chained_runtime, state);
+    }));
 }
 
 // ── use_animation_frame_when ────────────────────────────────────────────────

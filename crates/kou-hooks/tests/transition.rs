@@ -295,9 +295,9 @@ fn rapid_active_toggle_does_not_strand_animation() {
     ANIM_ACTIVE.with(|c| c.set(true));
     bump();
     rec.tick();
-    assert_eq!(host.drain().len() % 1, 0);
-    // ↑ just to use drain; immediately re-fill by leaving a stale
-    //   callback in queue.
+    // Drain whatever was armed; immediately re-fill by leaving a stale
+    // callback in queue.
+    let _ = host.drain();
 
     // Re-arm so we have a parked stale callback (active was true).
     bump();

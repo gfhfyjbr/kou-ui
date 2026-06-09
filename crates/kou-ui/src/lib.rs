@@ -166,8 +166,9 @@ pub mod prelude {
     };
     pub use kou_hooks::{
         AsyncValue, Ref, Setter, StartTransition, State, SuspenseScope, suspense,
-        use_animation_frame_when, use_async_value, use_context, use_deferred_value, use_effect,
-        use_memo, use_ref, use_state, use_suspense_resource, use_transition,
+        use_animation_frame, use_animation_frame_when, use_async_value, use_context,
+        use_deferred_value, use_effect, use_interval, use_memo, use_ref, use_state,
+        use_suspense_resource, use_timeout, use_transition,
     };
     pub use kou_signals::{Computed, Signal, computed, use_signal};
     // Scheduler primitives are surface-level enough to make the prelude.
