@@ -32,6 +32,10 @@ pub enum RenderMode {
     HalfBlock,
     AsciiGradient,
     ColoredAscii,
+    /// 2×4 braille dots per cell (`U+2800` block) — highest spatial
+    /// resolution of the four modes, one foreground colour per cell.
+    /// Best for line art and luma-dominated content.
+    Braille,
 }
 
 impl Default for RenderMode {
@@ -46,6 +50,7 @@ impl RenderMode {
             Self::HalfBlock => PixmapMode::HalfBlock,
             Self::AsciiGradient => PixmapMode::AsciiGradient,
             Self::ColoredAscii => PixmapMode::ColoredAscii,
+            Self::Braille => PixmapMode::Braille,
         }
     }
 }

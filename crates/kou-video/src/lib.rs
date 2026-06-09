@@ -2,16 +2,21 @@
 //!
 //! ASCII-video component for the `kou-ui` framework.
 //!
-//! Plays animated frames in a terminal through three render modes:
-//! crisp coloured **half-blocks**, classic monochrome **ASCII**, or
-//! **coloured ASCII** that blends shape and palette. Sources are
-//! pluggable through the [`VideoSource`] trait; bundled adapters cover
-//! animated GIFs (default) and FFmpeg-decoded files (opt-in via the
-//! `ffmpeg` feature).
+//! Plays animated frames in a terminal through four render modes:
+//! crisp coloured **half-blocks**, high-resolution **braille** dots,
+//! classic monochrome **ASCII**, or **coloured ASCII** that blends
+//! shape and palette. Sources are pluggable through the
+//! [`VideoSource`] trait; bundled adapters cover animated GIFs
+//! (default), FFmpeg-decoded files (opt-in via the `ffmpeg` feature)
+//! and GPU-rendered GLSL shaders (the `kou-shader` crate).
 //!
 //! ## Quick start
 //!
-//! ```no_run
+//! (`ignore`d as a doctest: the example launches through the `kou-ui`
+//! facade, which depends on this crate — linking it back here would be
+//! circular.)
+//!
+//! ```ignore
 //! use kou_ui::prelude::*;
 //! use kou_video::{ascii_video, use_video, GifSource, RenderMode};
 //!
@@ -35,7 +40,8 @@
 //!
 //! | Mode                       | Cells | Colour     | Notes                                              |
 //! |----------------------------|-------|------------|----------------------------------------------------|
-//! | [`RenderMode::HalfBlock`]  | 1 ↔ 2 pixels | fg + bg per cell | Highest resolution. Default.                     |
+//! | [`RenderMode::HalfBlock`]  | 1 ↔ 2 pixels | fg + bg per cell | Highest colour resolution. Default.              |
+//! | [`RenderMode::Braille`]    | 1 ↔ 2×4 dots | fg per cell      | Highest spatial resolution; luma-driven dots.     |
 //! | [`RenderMode::AsciiGradient`] | 1 ↔ 1 pixel | monochrome      | Lightest renderer load. Retro look.              |
 //! | [`RenderMode::ColoredAscii`]  | 1 ↔ 1 pixel | fg per cell      | Full-colour ASCII art.                            |
 //!

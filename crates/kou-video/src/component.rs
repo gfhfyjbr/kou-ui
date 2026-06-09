@@ -354,9 +354,13 @@ fn resolve_grid(frame: &Frame, cfg: &VideoConfig) -> (u32, u32) {
     if let Some(fraction) = cfg.fit_terminal_fraction {
         return fit_grid_to_terminal(frame, fraction);
     }
-    let cols = cfg.cols.unwrap_or(frame.width.max(1));
+    let cols = cfg.cols.unwrap_or_else(|| match cfg.mode {
+        RenderMode::Braille => frame.width.div_ceil(2).max(1),
+        _ => frame.width.max(1),
+    });
     let rows = cfg.rows.unwrap_or_else(|| match cfg.mode {
         RenderMode::HalfBlock => frame.height.div_ceil(2).max(1),
+        RenderMode::Braille => frame.height.div_ceil(4).max(1),
         RenderMode::AsciiGradient | RenderMode::ColoredAscii => frame.height.max(1),
     });
     (cols.max(1), rows.max(1))
