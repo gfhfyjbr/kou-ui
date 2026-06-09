@@ -42,11 +42,17 @@ pub const PIXMAP_ATTR_NAME: &str = "kou-tui-pixmap";
 /// * [`ColoredAscii`](Self::ColoredAscii) — glyph from the ramp as in
 ///   `AsciiGradient`, with the average pixel colour painted as the
 ///   cell's foreground.
+/// * [`Braille`](Self::Braille) — each cell is a 2×4 dot matrix from the
+///   Unicode braille block (`U+2800`–`U+28FF`): 8 luma samples per cell,
+///   the highest spatial resolution of the four modes, but only one
+///   foreground colour per cell. Best for line art, plotted data and
+///   shader/noise content where shape matters more than colour fidelity.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PixmapMode {
     HalfBlock,
     AsciiGradient,
     ColoredAscii,
+    Braille,
 }
 
 /// A row-major RGBA bitmap plus the rasterisation policy and ramp

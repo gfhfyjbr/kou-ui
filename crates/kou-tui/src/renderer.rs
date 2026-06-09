@@ -259,6 +259,12 @@ pub struct TuiRenderer {
     /// full `poll_timeout` so idle frames don't spin the CPU.
     paced_frame_pending: bool,
 
+    /// Earliest parked timer deadline reported by the host scheduler.
+    /// `next_poll_timeout` clamps the poll so the loop wakes right when
+    /// the timer is due instead of sleeping through it (or, worse,
+    /// frame-pacing at 60 Hz just to watch a 1 s timeout).
+    next_timer_deadline: Option<std::time::Instant>,
+
     options: LaunchOptions,
     stdout: Stdout,
 }
@@ -312,6 +318,7 @@ impl TuiRenderer {
             focus_chain_dirty: true,
             last_paint: None,
             paced_frame_pending: false,
+            next_timer_deadline: None,
             options,
             stdout,
         })
@@ -331,6 +338,13 @@ impl TuiRenderer {
         self.paced_frame_pending = pending;
     }
 
+    /// Tell the renderer when the host's earliest parked timer is due,
+    /// so the next `poll_events` wakes no later than that instant.
+    /// `None` clears the clamp.
+    pub fn set_next_timer_deadline(&mut self, deadline: Option<std::time::Instant>) {
+        self.next_timer_deadline = deadline;
+    }
+
     /// How long the next `poll_events` should block.
     ///
     /// During an animation we deduct the time already spent in the
@@ -343,12 +357,19 @@ impl TuiRenderer {
     /// return the full poll timeout — otherwise idle frames would
     /// busy-spin once `last_paint` slipped into the distant past.
     pub fn next_poll_timeout(&self) -> Duration {
-        if !self.paced_frame_pending {
-            return self.options.poll_timeout;
-        }
-        match self.last_paint {
-            Some(last) => self.options.poll_timeout.saturating_sub(last.elapsed()),
-            None => self.options.poll_timeout,
+        let base = if !self.paced_frame_pending {
+            self.options.poll_timeout
+        } else {
+            match self.last_paint {
+                Some(last) => self.options.poll_timeout.saturating_sub(last.elapsed()),
+                None => self.options.poll_timeout,
+            }
+        };
+        // Wake no later than the earliest parked timer — a due timer
+        // shouldn't have to wait out the rest of a full idle poll.
+        match self.next_timer_deadline {
+            Some(deadline) => base.min(deadline.saturating_duration_since(std::time::Instant::now())),
+            None => base,
         }
     }
 
@@ -697,6 +718,18 @@ impl TuiRenderer {
                 parent_bg,
                 effective_opacity,
             );
+            // Gradient post-pass: a `BorderGradient` attachment rewrites
+            // the freshly drawn rim's foreground per cell, so a multi-stop
+            // gradient travels *along* the frame instead of colouring four
+            // solid edges.
+            if let Some(AttrValue::Any(any)) = node.attrs.get(&AttrName::Custom(
+                crate::border_gradient::BORDER_GRADIENT_ATTR_NAME,
+            )) && let Some(gradient) = any
+                .as_any()
+                .downcast_ref::<crate::border_gradient::BorderGradient>()
+            {
+                paint_border_gradient(buf, x as i32, y as i32, w as i32, h as i32, gradient);
+            }
         }
 
         // ── pixmap attachment ────────────────────────────────────
@@ -809,11 +842,16 @@ impl TuiRenderer {
             || node.style.overflow_x != OverflowAxis::Visible
             || node.style.overflow_y != OverflowAxis::Visible;
         if clips_children {
+            // CSS clips overflow to the *padding box*: children must not
+            // paint over the node's own border rim. TUI borders are one
+            // cell thick per visible side, so inset the clip accordingly
+            // — otherwise a scrolled row draws right across the frame.
+            let (inset_top, inset_right, inset_bottom, inset_left) = border_clip_insets(node);
             buf.push_clip(ClipRect {
-                x: x as i32,
-                y: y as i32,
-                w: w as i32,
-                h: h as i32,
+                x: x as i32 + inset_left,
+                y: y as i32 + inset_top,
+                w: (w as i32 - inset_left - inset_right).max(0),
+                h: (h as i32 - inset_top - inset_bottom).max(0),
             });
         }
         // Scroll is a paint-time translation: children are positioned by
@@ -1051,6 +1089,10 @@ impl TuiRenderer {
     /// part of the *parent* (Textual's `inner` / `block` / `tall` /
     /// `panel` families). Pass `None` if the parent is transparent —
     /// the renderer falls back to the widget background.
+    ///
+    /// Keep the side-visibility rules in sync with
+    /// [`border_clip_insets`] — the overflow clip must hug exactly the
+    /// rim this function paints.
     #[allow(clippy::too_many_arguments)]
     fn draw_border(
         &self,
@@ -1649,21 +1691,42 @@ impl TuiRenderer {
             && let Some(node) = self.nodes.get(&focused_id)
             && matches!(node.tag, ElementTag::Input | ElementTag::TextArea)
             && is_text_like_input(node)
-            && !ke.modifiers.contains(cev::KeyModifiers::CONTROL)
-            && !ke.modifiers.contains(cev::KeyModifiers::ALT)
         {
+            let ctrl = ke.modifiers.contains(cev::KeyModifiers::CONTROL);
+            let alt = ke.modifiers.contains(cev::KeyModifiers::ALT);
+            let supr = ke.modifiers.contains(cev::KeyModifiers::SUPER);
             let current = node.input_value().unwrap_or("").to_string();
             let new_value = match (&key, ke.code) {
-                (Key::Char(c), _) if !c.is_control() => Some({
-                    let mut s = current.clone();
-                    s.push(*c);
-                    s
-                }),
+                // Word delete — Ctrl+Backspace (Linux/Windows) and
+                // Alt/Option+Backspace (macOS) both kill the word before
+                // the caret plus nothing else: "foo bar|" → "foo ".
+                (_, cev::KeyCode::Backspace) if ctrl || alt => Some(delete_last_word(&current)),
+                // Line delete — Cmd+Backspace on macOS. The caret always
+                // sits at the end of the buffer, so "to start of line"
+                // means clearing the whole value.
+                (_, cev::KeyCode::Backspace) if supr => Some(String::new()),
                 (_, cev::KeyCode::Backspace) => {
                     let mut s = current.clone();
                     s.pop();
                     Some(s)
                 }
+                // Chorded keys (Ctrl+C, Cmd+V, …) are commands, not
+                // text — fall through to the generic keyboard dispatch
+                // below instead of inserting the letter.
+                _ if ctrl || alt || supr => None,
+                (Key::Char(c), _) if !c.is_control() => Some({
+                    let mut s = current.clone();
+                    s.push(*c);
+                    s
+                }),
+                // `translate_key` maps the space bar to `Key::Space`,
+                // not `Key::Char(' ')` — without this arm a focused
+                // text field silently swallows every space.
+                (Key::Space, _) => Some({
+                    let mut s = current.clone();
+                    s.push(' ');
+                    s
+                }),
                 _ => None,
             };
             if let Some(value) = new_value {
@@ -2962,6 +3025,61 @@ fn blend_over(fg: Color, bg: Color) -> Color {
     Color::rgb(r, g, b)
 }
 
+/// Recolour the 1-cell border ring of `(x, y, w, h)` with `gradient`,
+/// walking the perimeter clockwise from the top-left corner so the
+/// gradient reads as one continuous sweep: top row left→right, right
+/// column top→bottom, bottom row right→left, left column bottom→top.
+///
+/// Only the foreground changes — glyphs and backgrounds laid down by
+/// `draw_border` stay untouched, so every border style (Round, Double,
+/// Tall, …) picks up the gradient for free.
+fn paint_border_gradient(
+    buf: &mut TermBuffer,
+    x: i32,
+    y: i32,
+    w: i32,
+    h: i32,
+    gradient: &crate::border_gradient::BorderGradient,
+) {
+    if w <= 0 || h <= 0 {
+        return;
+    }
+    let mut ring: Vec<(i32, i32)> = Vec::with_capacity((2 * (w + h)) as usize);
+    for cx in 0..w {
+        ring.push((x + cx, y));
+    }
+    for cy in 1..h - 1 {
+        ring.push((x + w - 1, y + cy));
+    }
+    if h > 1 {
+        for cx in (0..w).rev() {
+            ring.push((x + cx, y + h - 1));
+        }
+    }
+    if w > 1 {
+        for cy in (1..h - 1).rev() {
+            ring.push((x, y + cy));
+        }
+    }
+    let len = ring.len().max(1) as f32;
+    for (index, (cx, cy)) in ring.into_iter().enumerate() {
+        if let Some(cell) = buf.cell_mut(cx, cy) {
+            cell.fg = gradient.sample(index as f32 / len);
+        }
+    }
+}
+
+/// Kill the word before the caret, readline-style: trailing whitespace
+/// goes first, then the word itself, and the whitespace *before* that
+/// word survives — `"foo bar baz"` → `"foo bar "`, `"foo"` → `""`.
+fn delete_last_word(s: &str) -> String {
+    let trimmed = s.trim_end();
+    match trimmed.rfind(char::is_whitespace) {
+        Some(idx) => trimmed[..=idx].to_string(),
+        None => String::new(),
+    }
+}
+
 /// `true` when *any* border side has a non-`None` style and a width.
 fn border_has_visible_edge(edges: &BorderEdges) -> bool {
     let any = [&edges.top, &edges.right, &edges.bottom, &edges.left];
@@ -2971,6 +3089,33 @@ fn border_has_visible_edge(edges: &BorderEdges) -> bool {
                 .map(|w| w > 0.0)
                 .unwrap_or(false)
     })
+}
+
+/// Per-side clip insets (top, right, bottom, left) for a node whose
+/// children are clipped (`overflow != visible`): one cell for every side
+/// that paints a border rim, so children stop at the padding box instead
+/// of stomping the frame.
+///
+/// Mirrors the side-visibility rules of `TuiRenderer::draw_border`,
+/// including the synthetic `tall` frame fabricated for unstyled
+/// `<input>` / `<textarea>`.
+fn border_clip_insets(node: &TuiNode) -> (i32, i32, i32, i32) {
+    let visible = |s: BorderStyle| -> bool {
+        !matches!(
+            s,
+            BorderStyle::None | BorderStyle::Hidden | BorderStyle::Blank
+        )
+    };
+    let border = &node.style.border;
+    let mut top = visible(border.top.style);
+    let mut right = visible(border.right.style);
+    let mut bottom = visible(border.bottom.style);
+    let mut left = visible(border.left.style);
+    let is_input_like = matches!(node.tag, ElementTag::Input | ElementTag::TextArea);
+    if !(top || right || bottom || left) && is_input_like {
+        (top, right, bottom, left) = (true, true, true, true);
+    }
+    (top as i32, right as i32, bottom as i32, left as i32)
 }
 
 /// `true` when any corner of `radius` has a non-zero value.
@@ -3081,9 +3226,14 @@ where
         //    time already spent in this iteration. Lets a 60 Hz
         //    animation stay at 60 Hz instead of slipping to ~52 by
         //    paying full `poll_timeout` + work_time per frame.
-        reconciler
-            .renderer_mut()
-            .set_paced_frame_pending(host.has_pending());
+        //    Parked timers don't frame-pace — they clamp the poll to
+        //    their deadline instead, so a 1 s `use_timeout` costs one
+        //    wake-up rather than sixty.
+        {
+            let renderer = reconciler.renderer_mut();
+            renderer.set_paced_frame_pending(host.has_pending());
+            renderer.set_next_timer_deadline(host.next_deadline());
+        }
 
         // 1) Synchronous tick: drain queued host events + blocking lanes
         //    (SYNC / INPUT_CONTINUOUS / DEFAULT / RETRY). This always runs
@@ -3145,6 +3295,7 @@ fn paint_pixmap(pix: &crate::pixmap::Pixmap, x: i32, y: i32, w: i32, h: i32, buf
         crate::pixmap::PixmapMode::HalfBlock => paint_pixmap_half_block(pix, x, y, w, h, buf),
         crate::pixmap::PixmapMode::AsciiGradient => paint_pixmap_ascii(pix, x, y, w, h, buf, false),
         crate::pixmap::PixmapMode::ColoredAscii => paint_pixmap_ascii(pix, x, y, w, h, buf, true),
+        crate::pixmap::PixmapMode::Braille => paint_pixmap_braille(pix, x, y, w, h, buf),
     }
 }
 
@@ -3158,26 +3309,134 @@ fn paint_pixmap_half_block(
 ) {
     let cols = w as u32;
     let rows = h as u32;
-    // Two pixel rows per terminal row; scale source → target via
-    // nearest-neighbour sampling.
-    let sx = pix.width as f32 / cols.max(1) as f32;
-    let sy = pix.height as f32 / (rows * 2).max(1) as f32;
-    let max_px = pix.width.saturating_sub(1);
-    let max_py = pix.height.saturating_sub(1);
     let mask = pix.quantize_mask();
 
+    // Two pixel rows per terminal row. Each half-cell averages every
+    // source pixel that falls inside its span — point-sampling here
+    // aliased badly on large downscale ratios (a 1080p frame on an
+    // 80-column grid kept 1 pixel in ~180), while the ASCII path
+    // already averaged. `cell_span` degrades to a single pixel on
+    // upscale, so small sources keep the old nearest-neighbour look.
     for cy in 0..rows {
+        let (top_start, top_end) = cell_span(cy * 2, rows * 2, pix.height);
+        let (bot_start, bot_end) = cell_span(cy * 2 + 1, rows * 2, pix.height);
         for cx in 0..cols {
-            let px = ((cx as f32 * sx) as u32).min(max_px);
-            let py_top = (((cy * 2) as f32 * sy) as u32).min(max_py);
-            let py_bot = (((cy * 2 + 1) as f32 * sy) as u32).min(max_py);
-            let top = quantise_pixel(pix.pixel(px, py_top), mask);
-            let bot = quantise_pixel(pix.pixel(px, py_bot), mask);
+            let (x_start, x_end) = cell_span(cx, cols, pix.width);
+            let top = quantise_pixel(
+                block_mean_rgba(pix, x_start, x_end, top_start, top_end),
+                mask,
+            );
+            let bot = quantise_pixel(
+                block_mean_rgba(pix, x_start, x_end, bot_start, bot_end),
+                mask,
+            );
             let (ch, fg, bg) = classify_half(top, bot);
             if let Some(cell) = buf.cell_mut(x + cx as i32, y + cy as i32) {
                 cell.ch = ch;
                 cell.fg = fg;
                 cell.bg = bg;
+            }
+        }
+    }
+}
+
+/// Braille rasteriser — each cell carries a 2×4 dot matrix (`U+2800` block),
+/// i.e. 8 source samples per cell against half-block's 2. The trade-off:
+/// one foreground colour per cell, so it shines on luma-dominated content
+/// (line art, noise fields, shader plasma) and monochrome terminals.
+///
+/// Dots switch on by comparing each sub-block's luma against a per-cell
+/// threshold: the midpoint of the cell's luma range when the cell has
+/// contrast (≥ [`BRAILLE_CONTRAST_FLOOR`]), else a fixed mid-grey. The
+/// adaptive midpoint keeps edges crisp; the flat fallback stops uniform
+/// regions from dithering into noise (flat bright ⇒ all dots, flat dark ⇒
+/// blank).
+const BRAILLE_CONTRAST_FLOOR: u8 = 32;
+
+fn paint_pixmap_braille(
+    pix: &crate::pixmap::Pixmap,
+    x: i32,
+    y: i32,
+    w: i32,
+    h: i32,
+    buf: &mut TermBuffer,
+) {
+    let cols = w as u32;
+    let rows = h as u32;
+    let mask = pix.quantize_mask();
+
+    // Unicode braille dot weights by (sub-column, sub-row).
+    const DOT_BITS: [[u32; 4]; 2] = [
+        [0x01, 0x02, 0x04, 0x40], // left column: dots 1, 2, 3, 7
+        [0x08, 0x10, 0x20, 0x80], // right column: dots 4, 5, 6, 8
+    ];
+
+    for cy in 0..rows {
+        for cx in 0..cols {
+            // Mean colour + luma of all 8 sub-blocks of this cell.
+            let mut means = [[[0u8; 4]; 4]; 2];
+            let mut lumas = [[0u8; 4]; 2];
+            let mut lum_min = u8::MAX;
+            let mut lum_max = u8::MIN;
+            for (sub_x, col_means) in means.iter_mut().enumerate() {
+                let (x_start, x_end) = cell_span(cx * 2 + sub_x as u32, cols * 2, pix.width);
+                for (sub_y, mean) in col_means.iter_mut().enumerate() {
+                    let (y_start, y_end) = cell_span(cy * 4 + sub_y as u32, rows * 4, pix.height);
+                    *mean = block_mean_rgba(pix, x_start, x_end, y_start, y_end);
+                    let lum = if mean[3] == 0 {
+                        0
+                    } else {
+                        rec601_luma(mean[0], mean[1], mean[2])
+                    };
+                    lumas[sub_x][sub_y] = lum;
+                    lum_min = lum_min.min(lum);
+                    lum_max = lum_max.max(lum);
+                }
+            }
+
+            let threshold = if lum_max.saturating_sub(lum_min) >= BRAILLE_CONTRAST_FLOOR {
+                ((lum_min as u16 + lum_max as u16) / 2) as u8
+            } else {
+                127
+            };
+
+            let mut bits: u32 = 0;
+            let mut r_sum: u32 = 0;
+            let mut g_sum: u32 = 0;
+            let mut b_sum: u32 = 0;
+            let mut on: u32 = 0;
+            for sub_x in 0..2 {
+                for sub_y in 0..4 {
+                    let mean = means[sub_x][sub_y];
+                    if mean[3] > 0 && lumas[sub_x][sub_y] > threshold {
+                        bits |= DOT_BITS[sub_x][sub_y];
+                        r_sum += mean[0] as u32;
+                        g_sum += mean[1] as u32;
+                        b_sum += mean[2] as u32;
+                        on += 1;
+                    }
+                }
+            }
+
+            let (ch, fg) = if bits == 0 {
+                (' ', Color::BLACK)
+            } else {
+                let mean = quantise_pixel(
+                    [
+                        (r_sum / on) as u8,
+                        (g_sum / on) as u8,
+                        (b_sum / on) as u8,
+                        255,
+                    ],
+                    mask,
+                );
+                let glyph = char::from_u32(0x2800 + bits).unwrap_or('⣿');
+                (glyph, Color::rgb(mean[0], mean[1], mean[2]))
+            };
+            if let Some(cell) = buf.cell_mut(x + cx as i32, y + cy as i32) {
+                cell.ch = ch;
+                cell.fg = fg;
+                cell.bg = Color::BLACK;
             }
         }
     }

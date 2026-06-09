@@ -10,11 +10,13 @@
 
 #![deny(missing_debug_implementations)]
 
+pub mod border_gradient;
 pub mod font;
 pub mod pixmap;
 mod renderer;
 mod scheduler;
 
+pub use border_gradient::{BORDER_GRADIENT_ATTR_NAME, BorderGradient};
 pub use pixmap::{PIXMAP_ATTR_NAME, Pixmap, PixmapMode};
 pub use renderer::{LaunchError, LaunchOptions, TuiRenderer, launch, launch_with_options};
 pub use scheduler::TuiHostRuntime;
