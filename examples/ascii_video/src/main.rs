@@ -218,8 +218,10 @@ fn app() -> Element {
                 Ok(src) => src,
                 Err(err) => {
                     // Failed to load the file — bail out to plasma so
-                    // the example always shows *something*. The error
-                    // is printed via the panic hook on shutdown.
+                    // the example always shows *something*. This print
+                    // fires inside the alternate screen and is drawn
+                    // over immediately; the user-visible diagnostic
+                    // comes from the pre-launch check in `main`.
                     eprintln!("kou-video: failed to load `{path}`: {err}. Falling back to plasma.");
                     Box::new(PlasmaSource::new(128, 128))
                 }
@@ -280,6 +282,15 @@ fn app() -> Element {
 }
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
+    // Validate the CLI path *before* entering the alternate screen —
+    // anything printed once the TUI is up is drawn over and lost when
+    // the screen is restored. The app still falls back to plasma in
+    // the component, but the visible diagnostic has to come from here.
+    if let Some(path) = env::args().nth(1) {
+        if let Err(err) = kou_video::open(&path) {
+            eprintln!("kou-video: failed to load `{path}`: {err}. Falling back to plasma.");
+        }
+    }
     kou_ui::tui::launch(app)?;
     Ok(())
 }

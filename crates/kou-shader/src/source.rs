@@ -48,6 +48,13 @@ void main() {
 }
 "#;
 
+/// Upper bound (seconds) on the wall-clock delta folded into `iTime`
+/// per frame. Stalls longer than this — playback paused, debugger
+/// attached, terminal frozen — advance the clock by only this much, so
+/// `iTime` effectively freezes across pauses and the shader never sees
+/// a huge `iTimeDelta`. This matches Shadertoy's pause semantics.
+const MAX_FRAME_DELTA: f32 = 0.25;
+
 /// CPU mirror of [`SHADERTOY_UNIFORMS_GLSL`] (std140: vec3 pads to 16,
 /// trailing scalars keep the struct at 48 bytes).
 #[repr(C)]
@@ -93,9 +100,11 @@ impl MouseHandle {
 /// Construct with [`new`](Self::new) (dialect auto-detection),
 /// [`shadertoy`](Self::shadertoy) or [`raw_fragment`](Self::raw_fragment),
 /// wrap in [`kou_video::use_video`] / [`crate::use_glsl`], and hand to
-/// [`kou_video::ascii_video`]. `iTime` follows the wall clock from the
-/// first frame, so playback speed is real-time regardless of the player's
-/// frame pacing; [`reset`](VideoSource::reset) rewinds it to zero.
+/// [`kou_video::ascii_video`]. `iTime` accumulates the wall-clock time
+/// between frame pulls (each delta clamped to 250 ms), so playback
+/// speed is real-time while frames are flowing but a pause freezes the
+/// clock — matching Shadertoy; [`reset`](VideoSource::reset) rewinds it
+/// to zero.
 pub struct GlslSource {
     device: wgpu::Device,
     queue: wgpu::Queue,
@@ -109,7 +118,9 @@ pub struct GlslSource {
     padded_bytes_per_row: u32,
     fps: f32,
     mouse: MouseHandle,
-    started: Option<Instant>,
+    /// Accumulated `iTime`, fed by clamped per-frame deltas — see
+    /// [`MAX_FRAME_DELTA`].
+    time: f32,
     last_frame_at: Option<Instant>,
     frame_index: i32,
 }
@@ -126,11 +137,17 @@ impl std::fmt::Debug for GlslSource {
 }
 
 impl GlslSource {
-    /// Compile `source`, auto-detecting the dialect: a `void main(`
-    /// definition means raw Vulkan-GLSL, otherwise the source is treated
-    /// as Shadertoy-style (`mainImage`) and wrapped.
+    /// Compile `source`, auto-detecting the dialect: a `mainImage`
+    /// mention means Shadertoy-style (the source gets wrapped); failing
+    /// that, a `void main(` definition means raw Vulkan-GLSL. Shadertoy
+    /// is probed first so commented-out `void main(` leftovers in a
+    /// ported shader don't route it to [`raw_fragment`](Self::raw_fragment).
+    /// Call [`shadertoy`](Self::shadertoy) / [`raw_fragment`](Self::raw_fragment)
+    /// directly to override the detection.
     pub fn new(source: &str, width: u32, height: u32) -> Result<Self, ShaderError> {
-        if source.contains("void main(") || source.contains("void main (") {
+        if !source.contains("mainImage")
+            && (source.contains("void main(") || source.contains("void main ("))
+        {
             Self::raw_fragment(source, width, height)
         } else {
             Self::shadertoy(source, width, height)
@@ -309,7 +326,7 @@ impl GlslSource {
             padded_bytes_per_row,
             fps: 30.0,
             mouse: MouseHandle::default(),
-            started: None,
+            time: 0.0,
             last_frame_at: None,
             frame_index: 0,
         })
@@ -379,12 +396,28 @@ impl GlslSource {
         slice.map_async(wgpu::MapMode::Read, move |result| {
             let _ = tx.send(result);
         });
-        self.device
+        let mapped = self
+            .device
             .poll(wgpu::PollType::Wait)
-            .map_err(|err| ShaderError::Readback(err.to_string()))?;
-        rx.recv()
-            .map_err(|err| ShaderError::Readback(err.to_string()))?
-            .map_err(|err| ShaderError::Readback(err.to_string()))?;
+            .map_err(|err| ShaderError::Readback(err.to_string()))
+            .and_then(|_| {
+                rx.recv()
+                    .map_err(|err| ShaderError::Readback(err.to_string()))?
+                    .map_err(|err| ShaderError::Readback(err.to_string()))
+            });
+        if let Err(err) = mapped {
+            // Bail out through `unmap`: it cancels a still-pending
+            // mapping, so the next frame's `copy_texture_to_buffer`
+            // doesn't hit a mapped buffer — a validation error that
+            // panics via the uncaptured-error handler. If the mapping
+            // already failed and the buffer is back to idle, the unmap
+            // itself raises a benign `NotMapped` validation error, so
+            // capture it in an error scope and drop it.
+            self.device.push_error_scope(wgpu::ErrorFilter::Validation);
+            self.readback.unmap();
+            let _ = pollster::block_on(self.device.pop_error_scope());
+            return Err(err);
+        }
 
         let mut rgba = Vec::with_capacity((self.width * self.height * 4) as usize);
         {
@@ -406,19 +439,26 @@ impl VideoSource for GlslSource {
 
     fn next_frame(&mut self) -> Option<Frame> {
         let now = Instant::now();
-        let started = *self.started.get_or_insert(now);
-        let time = now.duration_since(started).as_secs_f32();
+        // `iTime` accumulates clamped wall-clock deltas instead of
+        // reading `now - started`: a pause freezes the clock, and
+        // resuming can't jump `iTime` forward or feed the shader a huge
+        // `iTimeDelta` — Shadertoy semantics.
         let time_delta = self
             .last_frame_at
-            .map(|last| now.duration_since(last).as_secs_f32())
+            .map(|last| {
+                let delta = now.duration_since(last).as_secs_f32().min(MAX_FRAME_DELTA);
+                self.time += delta;
+                delta
+            })
             .unwrap_or(1.0 / self.fps)
             .max(f32::EPSILON);
         self.last_frame_at = Some(now);
 
         // A GPU fault mid-playback (device lost, driver reset) ends the
         // stream; with `looping(true)` the player calls `reset` and the
-        // source gets a fresh chance on a recovered device.
-        let rgba = self.render(time, time_delta).ok()?;
+        // source retries on the same device — the process-wide
+        // `GpuContext` is created once, so there is no device recovery.
+        let rgba = self.render(self.time, time_delta).ok()?;
         self.frame_index = self.frame_index.wrapping_add(1);
 
         Some(Frame {
@@ -430,7 +470,7 @@ impl VideoSource for GlslSource {
     }
 
     fn reset(&mut self) {
-        self.started = None;
+        self.time = 0.0;
         self.last_frame_at = None;
         self.frame_index = 0;
     }

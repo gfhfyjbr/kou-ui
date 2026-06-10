@@ -107,7 +107,9 @@ pub enum Mutation<Id = HostId> {
     // ── Style ──────────────────────────────────────────────────────────
     SetStyle {
         id: Id,
-        style: Style,
+        /// Boxed: `Style` is ~2.7 KB and would otherwise dominate the
+        /// size of every `Mutation` in the batch.
+        style: Box<Style>,
     },
     SetStyleProperty {
         id: Id,

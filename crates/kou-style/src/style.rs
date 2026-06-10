@@ -64,6 +64,13 @@ pub struct Style {
     // Per-axis overflow. The legacy single-axis `overflow` field is
     // kept below for backward compat and feeds `overflow_x` / `_y`
     // when the per-axis values are at their defaults.
+    //
+    // Known wart: because `OverflowAxis::Visible` doubles as "unset",
+    // an *explicit* `overflow_x(Visible)` cannot override a
+    // non-visible legacy `overflow` — consumers (kou-layout, the TUI
+    // renderer) can't tell the two apart without an `Option`-typed
+    // field, which would break their direct reads. Set the legacy
+    // `overflow` to `Visible` when you want one axis visible.
     pub overflow: Overflow,
     pub overflow_x: OverflowAxis,
     pub overflow_y: OverflowAxis,
@@ -87,6 +94,9 @@ pub struct Style {
     /// `flex-basis` — the child's hypothetical main-axis size before
     /// grow/shrink kicks in. `None` ≡ `auto`.
     pub flex_basis: Option<Dimension>,
+    /// CSS `order`. **Not yet implemented**: taffy has no equivalent,
+    /// so no renderer consumes this field — children always lay out in
+    /// document order.
     pub order: i32,
 
     // ── Grid ───────────────────────────────────────────────────────────

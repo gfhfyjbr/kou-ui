@@ -55,10 +55,23 @@ impl TaskQueue {
     }
 
     /// Schedule `scope` at `lane`. Returns `true` if it was newly added,
-    /// `false` if it was already pending (in which case the existing entry
-    /// is left in place — re-rendering once handles both).
+    /// `false` if it was already pending. A duplicate push with a *more
+    /// urgent* lane upgrades the existing entry's priority in place (keeping
+    /// its original `seq` so FIFO order within a priority stays stable) —
+    /// otherwise a scope first scheduled at `IDLE` would keep being deferred
+    /// behind every transition even after receiving `TRANSITION` work.
     pub fn push(&mut self, scope: ScopeId, lane: Lane) -> bool {
         if !self.enqueued.insert(scope) {
+            if let Some(existing) = self.heap.iter().find(|t| t.scope == scope).copied()
+                && lane.priority() < existing.lane.priority()
+            {
+                self.heap.retain(|t| t.scope != scope);
+                self.heap.push(ScheduledTask {
+                    scope,
+                    lane: existing.lane | lane,
+                    seq: existing.seq,
+                });
+            }
             return false;
         }
         let seq = self.next_seq;
@@ -136,6 +149,23 @@ mod tests {
         assert!(q.push(a, Lane::TRANSITION));
         assert!(!q.push(a, Lane::TRANSITION));
         assert_eq!(q.len(), 1);
+    }
+
+    #[test]
+    fn duplicate_push_upgrades_priority() {
+        let mut map: SlotMap<ScopeId, ()> = SlotMap::with_key();
+        let a = make_scope(&mut map);
+        let b = make_scope(&mut map);
+        let mut q = TaskQueue::new();
+        q.push(a, Lane::IDLE);
+        q.push(b, Lane::TRANSITION);
+        // `a` receives transition work after being scheduled at IDLE — it
+        // must now compete at TRANSITION priority instead of being deferred
+        // behind every transition.
+        assert!(!q.push(a, Lane::TRANSITION));
+        assert_eq!(q.len(), 2);
+        assert_eq!(q.pop().unwrap().scope, a, "upgraded entry keeps FIFO seq");
+        assert_eq!(q.pop().unwrap().scope, b);
     }
 
     #[test]

@@ -58,7 +58,7 @@ impl Frame {
         if x >= self.width || y >= self.height {
             return [0, 0, 0, 0];
         }
-        let i = ((y * self.width + x) * 4) as usize;
+        let i = (y as usize * self.width as usize + x as usize) * 4;
         [
             self.rgba[i],
             self.rgba[i + 1],
@@ -74,6 +74,13 @@ impl Frame {
         if target_w == self.width && target_h == self.height {
             return self.clone();
         }
+        // An empty source has no pixels to sample — and `width - 1` /
+        // `height - 1` below would wrap. Return an opaque black frame.
+        if self.width == 0 || self.height == 0 {
+            let mut blank = Frame::blank(target_w, target_h);
+            blank.delay_ms = self.delay_ms;
+            return blank;
+        }
         let mut out = vec![0u8; (target_w as usize) * (target_h as usize) * 4];
         let sx = self.width as f32 / target_w.max(1) as f32;
         let sy = self.height as f32 / target_h.max(1) as f32;
@@ -81,9 +88,10 @@ impl Frame {
             let src_y = (ty as f32 * sy) as u32;
             for tx in 0..target_w {
                 let src_x = (tx as f32 * sx) as u32;
-                let src_i = ((src_y.min(self.height - 1) * self.width + src_x.min(self.width - 1))
-                    * 4) as usize;
-                let dst_i = ((ty * target_w + tx) * 4) as usize;
+                let src_i = (src_y.min(self.height - 1) as usize * self.width as usize
+                    + src_x.min(self.width - 1) as usize)
+                    * 4;
+                let dst_i = (ty as usize * target_w as usize + tx as usize) * 4;
                 out[dst_i..dst_i + 4].copy_from_slice(&self.rgba[src_i..src_i + 4]);
             }
         }

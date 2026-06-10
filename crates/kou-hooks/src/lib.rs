@@ -209,6 +209,12 @@ impl<T: PartialEq + 'static> DepsAny for T {
 
 /// Run `effect` if `deps` differs from the previously stored value.
 ///
+/// **`deps` must have reflexive equality** (`d == d`). Values that compare
+/// unequal to themselves — notably floats containing `NaN` — look "changed"
+/// on every render, so the effect re-fires each time (and hooks built on
+/// top, like [`use_async_value`], re-spawn their work). Hash the float bits
+/// or round-trip through `to_bits()` if you need float-shaped deps.
+///
 /// Phase 1 simplification: the effect runs *during* render, not after commit.
 /// Phase 2 will move effects into a post-commit queue, matching React.
 pub fn use_effect<D, F>(deps: D, effect: F)
@@ -257,6 +263,11 @@ where
 /// Cache the result of `compute` keyed by `deps`. The closure runs on the
 /// first render and every time `deps` changes; otherwise the previously
 /// produced value is cloned.
+///
+/// **`deps` must have reflexive equality** (`d == d`). Values that compare
+/// unequal to themselves — notably floats containing `NaN` — look "changed"
+/// on every render and force a recompute each time. Hash the float bits or
+/// round-trip through `to_bits()` if you need float-shaped deps.
 pub fn use_memo<T, D, F>(deps: D, compute: F) -> T
 where
     T: Clone + 'static,
@@ -273,8 +284,12 @@ where
                 value,
             }
         });
-        if cell.deps != deps {
-            let recompute = compute.take().expect("compute taken twice on deps change");
+        // `compute` is `None` when the init closure above just ran — the
+        // freshly-initialised slot must not recompute even if `deps` fails
+        // a self-comparison (non-reflexive equality, e.g. NaN).
+        if cell.deps != deps
+            && let Some(recompute) = compute.take()
+        {
             cell.deps = deps.clone();
             cell.value = recompute();
         }
@@ -416,14 +431,6 @@ impl fmt::Debug for UnmountGuard {
     }
 }
 
-impl UnmountGuard {
-    fn new<F: FnOnce() + 'static>(cb: F) -> Self {
-        Self {
-            cleanup: Some(Box::new(cb)),
-        }
-    }
-}
-
 impl Drop for UnmountGuard {
     fn drop(&mut self) {
         if let Some(cb) = self.cleanup.take() {
@@ -435,23 +442,18 @@ impl Drop for UnmountGuard {
 /// Register `cb` to fire when the owning component unmounts.
 ///
 /// Implemented via a [`Drop`] guard parked in a [`use_ref`] slot — the guard
-/// is constructed once on first render and stays alive across renders. When
-/// the fiber's hook storage is dropped (on unmount), the guard's `Drop` runs
-/// the callback. This survives panics in render: as long as the hook tape
+/// is allocated once on first render and stays alive across renders, while
+/// the stored closure is **refreshed on every render** so cleanup runs the
+/// latest render's capture, not a stale first-render one. When the fiber's
+/// hook storage is dropped (on unmount), the guard's `Drop` runs the
+/// callback. This survives panics in render: as long as the hook tape
 /// itself unwinds, the cleanup still runs.
 pub fn use_on_unmount<F>(cb: F)
 where
     F: FnOnce() + 'static,
 {
-    // Wrap the callback so only the first render's instance is moved into
-    // the guard — subsequent renders see a populated slot and skip init.
-    let cell = Cell::new(Some(cb));
-    use_ref(move || {
-        let cb = cell
-            .take()
-            .expect("use_ref init must run only once per component");
-        UnmountGuard::new(cb)
-    });
+    let guard = use_ref(|| UnmountGuard { cleanup: None });
+    guard.borrow_mut().cleanup = Some(Box::new(cb));
 }
 
 /// Shared state behind [`use_timeout`]. Parked in a `use_ref` slot via an
@@ -733,6 +735,11 @@ impl fmt::Debug for AnimFrameState {
 /// left to drive the next render. Animation stalls. Instead, every
 /// render arms a new callback; stale ones cheaply skip via the version
 /// check, the latest one runs.
+///
+/// No-op on inline hosts without an event loop
+/// ([`SyncRuntime`](kou_core::SyncRuntime), i.e. bare unit tests): there
+/// the host would run the callback *inline mid-render*, while the runtime
+/// is borrowed — any setter call inside `callback` would panic.
 pub fn use_animation_frame_when<F>(active: bool, callback: F)
 where
     F: Fn(f64) + 'static,
@@ -756,9 +763,12 @@ where
     };
 
     if should_schedule {
+        let runtime = with_active_render_data(|_scope, runtime| runtime.clone());
+        if !runtime.host_defers_callbacks() {
+            return;
+        }
         let cb = Rc::new(callback);
         let state_cell = state.clone();
-        let runtime = with_active_render_data(|_scope, runtime| runtime.clone());
         runtime.request_host_callback(Box::new(move || {
             // Stale-frame guard: skip if the hook re-rendered (version
             // bumped) or the animation stopped (`start` cleared).
@@ -893,10 +903,20 @@ impl StartTransition {
         // thread-local current-lane stack.
         let setter_out = self.pending_out.clone();
         with_lane(Lane::TRANSITION, move || {
+            // Drop guard: the final transition-lane update flips `pending`
+            // back off after the user's transition updates have been
+            // processed — and must be enqueued even if `body` panics,
+            // otherwise `is_pending` would read `true` forever. The guard
+            // drops inside `with_lane`, so the off-flip stays on the
+            // TRANSITION lane on both the normal and the unwind path.
+            struct PendingOff(Setter<bool>);
+            impl Drop for PendingOff {
+                fn drop(&mut self) {
+                    self.0.set(false);
+                }
+            }
+            let _off = PendingOff(setter_out);
             body();
-            // Final transition-lane update: flips `pending` back off after
-            // the user's transition updates have been processed.
-            setter_out.set(false);
         });
     }
 }
@@ -926,6 +946,11 @@ struct DeferredCell<T> {
     /// Most recent `value` argument we saw — used to detect changes without
     /// requiring `PartialEq` on the deferred slot itself.
     last_input: T,
+    /// Whether a TRANSITION catch-up update is already enqueued and not yet
+    /// applied. While one is in flight, new inputs only refresh
+    /// `last_input` — the in-flight update commits whatever the latest
+    /// input is at apply time, so a single update suffices.
+    catch_up_pending: bool,
 }
 
 impl<T: fmt::Debug> fmt::Debug for DeferredCell<T> {
@@ -933,6 +958,7 @@ impl<T: fmt::Debug> fmt::Debug for DeferredCell<T> {
         f.debug_struct("DeferredCell")
             .field("committed", &self.committed)
             .field("last_input", &self.last_input)
+            .field("catch_up_pending", &self.catch_up_pending)
             .finish()
     }
 }
@@ -948,13 +974,20 @@ impl<T: fmt::Debug> fmt::Debug for DeferredCell<T> {
 /// When the transition lane drains, the next render of the owning component
 /// sees `last_input == committed` and the function simply returns the
 /// up-to-date value.
+///
+/// **`value` must have reflexive equality** (`v == v`). Values that compare
+/// unequal to themselves — notably floats containing `NaN` — look like a
+/// fresh input on every render, so the hook keeps a catch-up cycling on the
+/// transition lane forever (one in-flight update at a time, but the lane
+/// never goes idle). Hash the float bits or round-trip through `to_bits()`
+/// if you need float-shaped values.
 pub fn use_deferred_value<T>(value: T) -> T
 where
     T: Clone + PartialEq + 'static,
 {
     let value_for_hook = value.clone();
-    let initial = Cell::new(Some(value.clone()));
-    let (committed, new_input, scope, hook_index, runtime) =
+    let initial = Cell::new(Some(value));
+    let (committed, should_enqueue, scope, hook_index, runtime) =
         with_active_hooks(move |scope, hooks, runtime| {
             let hook_index = hooks.cursor();
             let cell = hooks.next::<DeferredCell<T>, _>(|| {
@@ -964,28 +997,37 @@ where
                 DeferredCell {
                     committed: v.clone(),
                     last_input: v,
+                    catch_up_pending: false,
                 }
             });
             let new_input = cell.last_input != value_for_hook;
             if new_input {
                 cell.last_input = value_for_hook;
             }
+            // Only one catch-up in flight at a time: it reads `last_input`
+            // at apply time, so later inputs piggyback on it instead of
+            // stacking one queued update per render.
+            let should_enqueue = new_input && !cell.catch_up_pending;
+            if should_enqueue {
+                cell.catch_up_pending = true;
+            }
             (
                 cell.committed.clone(),
-                new_input,
+                should_enqueue,
                 scope,
                 hook_index,
                 runtime.clone(),
             )
         });
 
-    if new_input {
+    if should_enqueue {
         // Enqueue the catch-up under the TRANSITION lane: it runs after
         // every blocking-lane update has been processed, leaving the
         // deferred subtree on the latest value.
         runtime.enqueue_update_with_lane(scope, hook_index, Lane::TRANSITION, move |slot| {
             if let Some(cell) = slot.downcast_mut::<DeferredCell<T>>() {
-                cell.committed = value;
+                cell.committed = cell.last_input.clone();
+                cell.catch_up_pending = false;
             }
         });
     }
@@ -1072,6 +1114,12 @@ where
 /// are silently dropped — the receiver is replaced and a generation guard
 /// double-checks anything that races through.
 ///
+/// **`deps` must have reflexive equality** (`d == d`). Values that compare
+/// unequal to themselves — notably floats containing `NaN` — look "changed"
+/// on every render, so the hook spawns a fresh worker thread per render and
+/// never settles. Hash the float bits or round-trip through `to_bits()` if
+/// you need float-shaped deps.
+///
 /// Standalone form — use this when there is no Suspense boundary in scope.
 /// Inside a [`suspense`] tree, prefer [`use_suspense_resource`], which also
 /// registers the loading state with the surrounding boundary.
@@ -1129,9 +1177,20 @@ where
 
     use_animation_frame_when(is_loading, {
         let receiver_slot = receiver_slot.clone();
+        let next_generation = next_generation.clone();
         let set_cell = set_cell.clone();
         let set_poll_tick = set_poll_tick.clone();
         move |_elapsed_ms| {
+            // Stale-snapshot guard — checked BEFORE touching the channel.
+            // This poll captured the generation visible at render time; if
+            // the effect has since spawned a newer worker (the generation
+            // bump's re-render may not have committed yet), receiving here
+            // would consume — and drop — the fresh worker's result, leaving
+            // the resource stuck on `Loading` forever. Bail and let the
+            // already-scheduled re-render arm a fresh poll.
+            if *next_generation.borrow() != current_generation {
+                return;
+            }
             let received = receiver_slot
                 .borrow()
                 .as_ref()
@@ -1276,6 +1335,8 @@ enum SuspenseRegistration {
 ///
 /// Falls back to [`use_async_value`] semantics (no registration) when there
 /// is no boundary in scope.
+///
+/// **`deps` must have reflexive equality** — see [`use_async_value`].
 pub fn use_suspense_resource<D, T, F>(deps: D, compute: F) -> AsyncValue<T>
 where
     D: Clone + PartialEq + Send + 'static,

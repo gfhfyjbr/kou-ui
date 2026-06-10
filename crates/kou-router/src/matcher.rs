@@ -6,7 +6,9 @@
 //! * `"/about"`          — literal segment, exact match.
 //! * `"/users/:id"`      — `:id` captures the segment into a named parameter.
 //! * `"/files/*rest"`    — `*rest` is a wildcard that swallows the remaining
-//!   path (zero or more segments) into a single named parameter.
+//!   path (zero or more segments) into a single named parameter. A wildcard
+//!   is only meaningful as the **final** pattern segment; a pattern like
+//!   `"/a/*x/b"` matches nothing.
 //!
 //! Matching is **exact** otherwise: trailing slashes don't count, two
 //! consecutive slashes are collapsed, but a pattern of two segments will
@@ -104,8 +106,13 @@ pub fn match_path(pattern: &str, path: &str) -> Option<Params> {
         let seg = pat_segs[i];
 
         // Wildcard: `*rest` (or bare `*`) consumes everything that follows
-        // — including zero remaining segments.
+        // — including zero remaining segments. It is only valid as the
+        // *final* pattern segment; `/a/*x/b` could never bind `x`
+        // unambiguously, so such a pattern matches nothing.
         if let Some(name) = seg.strip_prefix('*') {
+            if i + 1 != pat_segs.len() {
+                return None;
+            }
             let rest = if i < path_segs.len() {
                 path_segs[i..].join("/")
             } else {
@@ -140,31 +147,39 @@ pub fn match_path(pattern: &str, path: &str) -> Option<Params> {
     }
 }
 
-/// Specificity score used when ranking competing routes. Higher = wins.
+/// Lexicographic ranking key produced by [`specificity`]:
+/// `(literal_count, param_count, no_wildcard, segment_count)`.
+pub(crate) type Specificity = (u32, u32, u32, u32);
+
+/// Specificity key used when ranking competing routes. Compared
+/// lexicographically — greater = wins. In order of priority:
 ///
-/// Heuristic, in order of weight:
+/// 1. More literal segments win.
+/// 2. More `:param` segments win.
+/// 3. A pattern without a `*wildcard` beats one with (the catch-all is the
+///    lowest-precedence escape hatch — `/files` must outrank `/files/*rest`).
+/// 4. Longer patterns beat shorter on remaining ties.
 ///
-/// 1. Each literal segment scores 4.
-/// 2. Each `:param` segment scores 2.
-/// 3. Each `*wildcard` scores 1 (it's the lowest-precedence catch-all).
-/// 4. Longer patterns beat shorter on ties (one extra point per segment).
-///
-/// Returns `(score, segment_count)` so a stable sort by both keys yields a
-/// deterministic ranking — most specific first.
-pub(crate) fn specificity(pattern: &str) -> (u32, u32) {
+/// Segments after a wildcard are dead weight ([`match_path`] rejects such
+/// patterns outright), so scoring stops at the wildcard.
+pub(crate) fn specificity(pattern: &str) -> Specificity {
     let segs = split_segments(pattern);
-    let mut score: u32 = 0;
+    let mut literals: u32 = 0;
+    let mut params: u32 = 0;
+    let mut no_wildcard: u32 = 1;
+    let mut counted: u32 = 0;
     for seg in &segs {
+        counted += 1;
         if seg.starts_with('*') {
-            score += 1;
+            no_wildcard = 0;
+            break;
         } else if seg.starts_with(':') {
-            score += 2;
+            params += 1;
         } else {
-            score += 4;
+            literals += 1;
         }
     }
-    score += segs.len() as u32;
-    (score, segs.len() as u32)
+    (literals, params, no_wildcard, counted)
 }
 
 /// `(index, params)` of the highest-specificity pattern that matches `path`.
@@ -172,13 +187,13 @@ pub(crate) fn specificity(pattern: &str) -> (u32, u32) {
 /// Ties are broken by the patterns' original order — the earlier route wins,
 /// matching the "list-comes-first" intuition users have for route tables.
 pub(crate) fn match_first(patterns: &[&str], path: &str) -> Option<(usize, Params)> {
-    let mut best: Option<(usize, Params, u32)> = None;
+    let mut best: Option<(usize, Params, Specificity)> = None;
     for (idx, pattern) in patterns.iter().enumerate() {
         if let Some(params) = match_path(pattern, path) {
-            let score = specificity(pattern).0;
+            let key = specificity(pattern);
             match &best {
-                Some((_, _, best_score)) if *best_score >= score => {}
-                _ => best = Some((idx, params, score)),
+                Some((_, _, best_key)) if *best_key >= key => {}
+                _ => best = Some((idx, params, key)),
             }
         }
     }
@@ -260,6 +275,35 @@ mod tests {
         let routes = ["/files/*rest", "/files/:name"];
         let (idx, _) = match_first(&routes, "/files/readme.md").unwrap();
         assert_eq!(idx, 1, "param beats wildcard");
+    }
+
+    #[test]
+    fn exact_literal_beats_trailing_wildcard() {
+        // Regression: the old additive score let `/files/*rest` (catch-all)
+        // outrank the exact `/files` route for the path `/files`.
+        let routes = ["/files/*rest", "/files"];
+        let (idx, _) = match_first(&routes, "/files").unwrap();
+        assert_eq!(idx, 1, "exact literal must beat the catch-all");
+
+        // …while deeper paths still fall through to the wildcard.
+        let (idx, p) = match_first(&routes, "/files/a/b").unwrap();
+        assert_eq!(idx, 0);
+        assert_eq!(p.get("rest"), Some("a/b"));
+    }
+
+    #[test]
+    fn non_terminal_wildcard_matches_nothing() {
+        // Regression: `/a/*x/b` used to match *everything* under `/a` and
+        // bind `x` to the remainder, silently ignoring the trailing `/b`.
+        assert!(match_path("/a/*x/b", "/a/anything/b").is_none());
+        assert!(match_path("/a/*x/b", "/a/b").is_none());
+        assert!(match_path("/a/*x/b", "/a").is_none());
+        assert!(match_path("/*x/b", "/x/b").is_none());
+    }
+
+    #[test]
+    fn dead_segments_after_wildcard_do_not_inflate_rank() {
+        assert_eq!(specificity("/a/*x/b/c/d"), specificity("/a/*x"));
     }
 
     #[test]

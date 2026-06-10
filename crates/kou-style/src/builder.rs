@@ -472,6 +472,9 @@ impl Style {
         self
     }
 
+    /// CSS `order`. **Not yet implemented** — taffy has no equivalent
+    /// and no renderer consumes the field yet; children always lay out
+    /// in document order. Kept so styles round-trip.
     pub fn order(mut self, o: i32) -> Self {
         self.order = o;
         self

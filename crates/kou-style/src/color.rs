@@ -215,9 +215,14 @@ impl Color {
         let b = (b as f32 * mix).round() as u8;
         Self::Srgb { r, g, b, a }
     }
+}
 
-    /// Parse a CSS colour string — see the impl for the supported subset.
-    pub fn from_str(s: &str) -> Result<Self, ParseColorError> {
+/// Parse a CSS colour string — the same subset `parse_color` supports.
+/// Enables `"tomato".parse::<Color>()`.
+impl std::str::FromStr for Color {
+    type Err = ParseColorError;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
         parse_color(s)
     }
 }
@@ -400,13 +405,9 @@ fn hsl_to_rgb(h: f32, s: f32, l: f32) -> (f32, f32, f32) {
 }
 
 fn hue_to_rgb(p: f32, q: f32, t: f32) -> f32 {
-    let t = if t < 0.0 {
-        t + 1.0
-    } else if t > 1.0 {
-        t - 1.0
-    } else {
-        t
-    };
+    // Callers pass t in [-1/3, 4/3), but wrap with rem_euclid so an
+    // out-of-range hue can't silently skip the normalisation.
+    let t = t.rem_euclid(1.0);
     if t < 1.0 / 6.0 {
         return p + (q - p) * 6.0 * t;
     }
@@ -462,6 +463,9 @@ fn parse_color(input: &str) -> Result<Color, ParseColorError> {
     if let Some(args) = strip_func(&lower, "hsl").or_else(|| strip_func(&lower, "hsla")) {
         return parse_hsl_args(&args);
     }
+    if let Some(args) = strip_func(&lower, "hwb") {
+        return parse_hwb_args(&args);
+    }
     if let Some(args) = strip_func(&lower, "oklch") {
         return parse_oklch_args(&args);
     }
@@ -474,7 +478,7 @@ fn parse_color(input: &str) -> Result<Color, ParseColorError> {
     err(format!("unrecognised colour `{input}`"))
 }
 
-fn strip_func<'a>(s: &'a str, name: &str) -> Option<String> {
+fn strip_func(s: &str, name: &str) -> Option<String> {
     let prefix = format!("{name}(");
     let rest = s.strip_prefix(&prefix)?;
     let inner = rest.strip_suffix(')')?;
@@ -482,6 +486,12 @@ fn strip_func<'a>(s: &'a str, name: &str) -> Option<String> {
 }
 
 fn parse_hex(rest: &str) -> Result<Color, ParseColorError> {
+    // `u8::from_str_radix` happily accepts a leading `+`, so e.g.
+    // `#+1+2+3` would sneak through the pair parser — reject anything
+    // that isn't a plain hex digit up front.
+    if !rest.chars().all(|c| c.is_ascii_hexdigit()) {
+        return err(format!("invalid hex digit in `#{rest}`"));
+    }
     let chars: Vec<char> = rest.chars().collect();
     let pair = |a: char, b: char| -> Result<u8, ParseColorError> {
         u8::from_str_radix(&format!("{a}{b}"), 16).map_err(|_| ParseColorError {
@@ -588,15 +598,29 @@ fn parse_angle(s: &str) -> Result<f32, ParseColorError> {
     let strip = |suffix: &str| s.strip_suffix(suffix);
     if let Some(v) = strip("deg") {
         parse_number(v)
-    } else if let Some(v) = strip("rad") {
-        Ok(parse_number(v)?.to_degrees())
+    // `grad` must be tried before `rad`: "133grad" also ends in "rad"
+    // and would otherwise be misparsed as the number "133g".
     } else if let Some(v) = strip("grad") {
         Ok(parse_number(v)? * 360.0 / 400.0)
+    } else if let Some(v) = strip("rad") {
+        Ok(parse_number(v)?.to_degrees())
     } else if let Some(v) = strip("turn") {
         Ok(parse_number(v)? * 360.0)
     } else {
         parse_number(s)
     }
+}
+
+/// Parse a percentage component that lands in `0..=1` — with or
+/// without the `%` sign. Modern CSS allows `hsl(120 50 50)` where the
+/// unitless `50` still means 50%, so both spellings scale by 1/100.
+fn parse_percent_unit(s: &str) -> Result<f32, ParseColorError> {
+    let s = s.trim();
+    let v = match s.strip_suffix('%') {
+        Some(p) => parse_number(p)?,
+        None => parse_number(s)?,
+    };
+    Ok((v / 100.0).clamp(0.0, 1.0))
 }
 
 fn parse_hsl_args(args: &str) -> Result<Color, ParseColorError> {
@@ -605,8 +629,8 @@ fn parse_hsl_args(args: &str) -> Result<Color, ParseColorError> {
         return err(format!("hsl expects 3 or 4 args, got {}", pieces.len()));
     }
     let h = parse_angle(&pieces[0])?;
-    let s = parse_percent_or_byte(&pieces[1], 1.0)?;
-    let l = parse_percent_or_byte(&pieces[2], 1.0)?;
+    let s = parse_percent_unit(&pieces[1])?;
+    let l = parse_percent_unit(&pieces[2])?;
     let a = if let Some(s) = slash_alpha {
         parse_alpha(&s)?
     } else if pieces.len() == 4 {
@@ -615,6 +639,24 @@ fn parse_hsl_args(args: &str) -> Result<Color, ParseColorError> {
         1.0
     };
     Ok(Color::Hsl { h, s, l, a })
+}
+
+fn parse_hwb_args(args: &str) -> Result<Color, ParseColorError> {
+    let (pieces, slash_alpha) = split_args(args);
+    if pieces.len() != 3 && pieces.len() != 4 {
+        return err(format!("hwb expects 3 or 4 args, got {}", pieces.len()));
+    }
+    let h = parse_angle(&pieces[0])?;
+    let w = parse_percent_unit(&pieces[1])?;
+    let b = parse_percent_unit(&pieces[2])?;
+    let a = if let Some(s) = slash_alpha {
+        parse_alpha(&s)?
+    } else if pieces.len() == 4 {
+        parse_alpha(&pieces[3])?
+    } else {
+        1.0
+    };
+    Ok(Color::Hwb { h, w, b, a })
 }
 
 fn parse_oklch_args(args: &str) -> Result<Color, ParseColorError> {

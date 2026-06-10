@@ -8,18 +8,25 @@ use crate::fiber::{FiberFlags, FiberId, FiberKind};
 use crate::scope::ScopeId;
 
 use super::Reconciler;
+use super::mount::Attach;
 
 impl<R> Reconciler<R>
 where
     R: Renderer,
 {
     /// Re-run the component at `fiber_id` and reconcile its single child.
+    ///
+    /// If the render panics the previous subtree is left untouched — the
+    /// renderer keeps the last good output on screen and descendant state
+    /// survives until a later render succeeds.
     pub(crate) fn rerender_component(&mut self, fiber_id: FiberId) {
         let (scope, render_fn) = match &self.arena[fiber_id].kind {
             FiberKind::Component { scope, render, .. } => (*scope, render.clone()),
             _ => return,
         };
-        let element = self.run_component_for(fiber_id, scope, &render_fn);
+        let Some(element) = self.run_component_for(fiber_id, scope, &render_fn) else {
+            return;
+        };
         self.reconcile_children(fiber_id, vec![element]);
     }
 
@@ -47,8 +54,17 @@ where
         parent_host: HostId,
     ) -> FiberId {
         if !Self::same_kind(&self.arena[old_id].kind, &new_el) {
+            // The replacement must take the old child's position, not the
+            // end of the host parent's child list — find the first host
+            // node after `old_id` (while its sibling links are intact) and
+            // insert before it.
+            let anchor = self.host_sibling_after(old_id);
             self.unmount(old_id);
-            return self.create_and_commit(new_el, parent, parent_host);
+            let attach = match anchor {
+                Some(anchor) => Attach::Before(anchor),
+                None => Attach::Append,
+            };
+            return self.create_subtree(new_el, parent, parent_host, attach);
         }
 
         match new_el {
@@ -132,8 +148,11 @@ where
         if let FiberKind::Component { render: stored, .. } = &mut self.arena[old_id].kind {
             *stored = render.clone();
         }
-        let rendered = self.run_component_for(old_id, scope, &render);
-        self.reconcile_children(old_id, vec![rendered]);
+        // On a render panic keep the previous subtree (and its state) on
+        // screen instead of diffing against an empty fragment.
+        if let Some(rendered) = self.run_component_for(old_id, scope, &render) {
+            self.reconcile_children(old_id, vec![rendered]);
+        }
         old_id
     }
 

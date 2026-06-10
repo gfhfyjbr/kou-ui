@@ -79,11 +79,9 @@ const SHADER_NAMES: [&str; 3] = ["PLASMA", "TUNNEL", "WAVES"];
 
 // ── UI ─────────────────────────────────────────────────────────────────────
 
-fn pill(
-    label: String,
-    bg: Color,
-    on_click: Box<dyn Fn(&DomEvent<kou_ui::renderer::HostId>)>,
-) -> Element {
+type ClickHandler = Box<dyn Fn(&DomEvent<kou_ui::renderer::HostId>)>;
+
+fn pill(label: String, bg: Color, on_click: ClickHandler) -> Element {
     button()
         .style(
             Style::flex_row()

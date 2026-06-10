@@ -6,7 +6,7 @@
 /// renderer treats `Length`, `Px` and font-relative units as logical
 /// pixels rounded to cells; viewport / container / `Calc` units are
 /// currently flattened to `0` and will be wired up in later phases.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 #[non_exhaustive]
 pub enum Dimension {
     // ── Absolute ──
@@ -49,6 +49,7 @@ pub enum Dimension {
 
     // ── Keywords ──
     /// Let the layout engine decide.
+    #[default]
     Auto,
     MinContent,
     MaxContent,
@@ -59,12 +60,6 @@ pub enum Dimension {
     // ── Computed ──
     Calc(Box<CalcExpr>),
     Var(&'static str, Option<Box<Dimension>>),
-}
-
-impl Default for Dimension {
-    fn default() -> Self {
-        Self::Auto
-    }
 }
 
 impl Dimension {
@@ -137,16 +132,11 @@ pub enum CalcExpr {
 }
 
 /// A dimension that also accepts the `auto` keyword (margin, inset).
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub enum DimensionAuto {
+    #[default]
     Auto,
     Value(Dimension),
-}
-
-impl Default for DimensionAuto {
-    fn default() -> Self {
-        Self::Auto
-    }
 }
 
 impl From<Dimension> for DimensionAuto {

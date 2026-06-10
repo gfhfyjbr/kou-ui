@@ -23,7 +23,7 @@ use kou_core::{Element, component, provide, text};
 use kou_hooks::{use_ref, use_state};
 
 use crate::context::{HistoryFn, NavigateFn, RouterContext};
-use crate::history::{History, MemoryHistory};
+use crate::history::{History, MemoryHistory, canonicalise};
 use crate::matcher::{Params, match_first};
 
 /// A single (pattern, view) pair in the route table.
@@ -71,6 +71,17 @@ impl std::fmt::Debug for RouterState {
 
 /// Top-level router. Configured through the builder, finalised via
 /// [`Router::build`].
+///
+/// # Component identity is shared across all routers
+///
+/// Every `Router` builds the *same* closure type in [`Router::build`], so
+/// **all** router instances share one component identity. Conditionally
+/// swapping two different routers at the same tree position — say
+/// `Router::new(AUTH)` ↔ `Router::new(APP)` — makes the reconciler treat
+/// them as the same component and *reuse* the old router's hook state
+/// (history stack, current path). If you need to switch between distinct
+/// routers in place, key them manually (or otherwise change the tree shape)
+/// to force a remount.
 #[derive(Copy, Clone)]
 pub struct Router {
     routes: &'static [Route],
@@ -142,8 +153,11 @@ fn render_root(cfg: Router) -> Element {
     let initial = cfg.initial;
     // `initial` is `&'static str` (`Copy`), so the closure stays
     // `Copy + FnOnce` — `use_state` / `use_ref` invoke the initialiser
-    // exactly once on first render and ignore it after.
-    let (path_snapshot, set_path) = use_state(|| initial.to_owned());
+    // exactly once on first render and ignore it after. Seed the state with
+    // the *canonicalised* path so it agrees with what `MemoryHistory::new`
+    // stores — otherwise `use_route()` would report the raw `initial`
+    // (e.g. `"about"` or `"/about/"`) until the first navigation.
+    let (path_snapshot, set_path) = use_state(|| canonicalise(initial));
     let history_ref = use_ref(|| RouterState {
         history: Box::new(MemoryHistory::new(initial)),
     });

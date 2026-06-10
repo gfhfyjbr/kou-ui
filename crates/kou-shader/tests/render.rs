@@ -49,6 +49,67 @@ fn renders_a_shadertoy_frame() {
     assert!(source.next_frame().is_some());
 }
 
+/// Regression: dialect auto-detection must prefer Shadertoy (`mainImage`)
+/// over a `void main(` that only appears in a comment — previously this
+/// source was routed to `raw_fragment` and failed to compile.
+#[test]
+fn auto_detection_ignores_commented_out_main() {
+    const SOURCE: &str = r#"
+// Ported from a raw shader; the old entry was: void main() { ... }
+void mainImage(out vec4 fragColor, in vec2 fragCoord) {
+    fragColor = vec4(1.0, 0.0, 0.0, 1.0);
+}
+"#;
+    let mut source = match GlslSource::new(SOURCE, 8, 8) {
+        Ok(source) => source,
+        Err(ShaderError::NoAdapter(_) | ShaderError::Device(_)) => return,
+        Err(err) => panic!("Shadertoy source mis-routed to raw dialect: {err}"),
+    };
+    let frame = source.next_frame().expect("first frame");
+    assert!(frame.rgba[0] > 200, "shader must render red: {:?}", &frame.rgba[..4]);
+}
+
+/// Regression: a gap between frame pulls (paused playback) must freeze
+/// `iTime` rather than jump it forward, and `iTimeDelta` is clamped.
+/// The shader writes `iTime` to red and `iTimeDelta` to green, so the
+/// readback doubles as a probe.
+#[test]
+fn pause_freezes_itime() {
+    const TIME_PROBE: &str = r#"
+void mainImage(out vec4 fragColor, in vec2 fragCoord) {
+    fragColor = vec4(iTime, iTimeDelta, 0.0, 1.0);
+}
+"#;
+    let mut source = match GlslSource::new(TIME_PROBE, 8, 8) {
+        Ok(source) => source,
+        Err(ShaderError::NoAdapter(_) | ShaderError::Device(_)) => return,
+        Err(err) => panic!("unexpected setup failure: {err}"),
+    };
+
+    let first = source.next_frame().expect("first frame");
+    assert!(
+        first.rgba[0] <= 2,
+        "iTime must start at ~0, got red = {}",
+        first.rgba[0]
+    );
+
+    // Simulate a pause: no pulls for 600 ms. Deltas are clamped to
+    // 0.25 s, so the clock may advance to at most ~0.25 → red ≤ ~64;
+    // wall-clock iTime would read ≥ 0.6 → red ≥ ~153.
+    std::thread::sleep(std::time::Duration::from_millis(600));
+    let second = source.next_frame().expect("second frame");
+    assert!(
+        second.rgba[0] <= 70,
+        "iTime jumped across a pause: red = {}",
+        second.rgba[0]
+    );
+    assert!(
+        second.rgba[1] <= 70,
+        "iTimeDelta not clamped: green = {}",
+        second.rgba[1]
+    );
+}
+
 #[test]
 fn glsl_errors_surface_as_compile_diagnostics() {
     let result = GlslSource::new(

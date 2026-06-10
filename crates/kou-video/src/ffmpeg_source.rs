@@ -91,15 +91,13 @@ impl FfmpegSource {
         // Derive a per-frame delay from the average frame rate. This is
         // a hint only — the player honours `Fps::Native` by reading
         // each frame's delay_ms.
-        let avg_fps = {
-            let stream = state.ictx.stream(state.stream_index).unwrap();
-            let r = stream.avg_frame_rate();
-            if r.numerator() > 0 && r.denominator() > 0 {
-                r.numerator() as f64 / r.denominator() as f64
-            } else {
-                30.0
-            }
-        };
+        let avg_fps = state
+            .ictx
+            .stream(state.stream_index)
+            .map(|s| s.avg_frame_rate())
+            .filter(|r| r.numerator() > 0 && r.denominator() > 0)
+            .map(|r| r.numerator() as f64 / r.denominator() as f64)
+            .unwrap_or(30.0);
         let delay_ms = (1000.0 / avg_fps.max(1.0)).round() as u32;
 
         Ok(Self {
@@ -112,11 +110,11 @@ impl FfmpegSource {
     }
 
     fn build_state(path: &Path) -> Result<DecoderState, FfmpegError> {
-        let ictx = input(&path).map_err(FfmpegError)?;
+        let ictx = input(path).map_err(FfmpegError)?;
         let stream = ictx
             .streams()
             .best(Type::Video)
-            .ok_or_else(|| FfmpegError(ffmpeg::Error::StreamNotFound))?;
+            .ok_or(FfmpegError(ffmpeg::Error::StreamNotFound))?;
         let stream_index = stream.index();
 
         let decoder_ctx = ffmpeg::codec::context::Context::from_parameters(stream.parameters())?;
@@ -163,11 +161,24 @@ impl VideoSource for FfmpegSource {
                 if st.scaler.run(&decoded, &mut rgba).is_err() {
                     return None;
                 }
-                let stride = rgba.stride(0) as usize;
+                let stride = rgba.stride(0);
                 let data = rgba.data(0);
                 let row_bytes = (width as usize) * 4;
-                let mut buf = Vec::with_capacity(row_bytes * height as usize);
-                for y in 0..height as usize {
+                // A malformed decode can hand back a buffer smaller than
+                // `height` rows of `width` RGBA pixels — bail out instead
+                // of panicking on the slice below.
+                let rows = height as usize;
+                if stride < row_bytes
+                    || rows
+                        .checked_sub(1)
+                        .and_then(|last| last.checked_mul(stride))
+                        .map(|last_off| last_off + row_bytes > data.len())
+                        .unwrap_or(true)
+                {
+                    return None;
+                }
+                let mut buf = Vec::with_capacity(row_bytes * rows);
+                for y in 0..rows {
                     let off = y * stride;
                     buf.extend_from_slice(&data[off..off + row_bytes]);
                 }
@@ -190,6 +201,10 @@ impl VideoSource for FfmpegSource {
                 let (stream, packet) = match item {
                     Ok(pair) => pair,
                     Err(_) => {
+                        // Flush the decoder like the clean-EOF path
+                        // below does, so reorder-buffered (B-)frames
+                        // still drain before the stream ends.
+                        let _ = st.decoder.send_eof();
                         st.eof = true;
                         break;
                     }

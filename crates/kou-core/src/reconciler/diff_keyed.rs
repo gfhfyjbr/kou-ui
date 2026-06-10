@@ -101,7 +101,18 @@ pub(super) fn reconcile_keyed<R>(
     }
 
     // Place / move target fibers using right-to-left anchor walk.
-    let mut anchor: Option<HostId> = None;
+    //
+    // The walk's starting anchor matters when `parent` is a fragment (or
+    // other non-host fiber): the host parent's child list may continue past
+    // this keyed list, and seeding with `None` would `AppendChild` the
+    // right-most item — dragging the whole list behind those trailing
+    // siblings on every diff. Seed with the first host node *after* the
+    // fragment instead.
+    let mut anchor: Option<HostId> = if reconciler.arena[parent].host_id.is_some() {
+        None
+    } else {
+        reconciler.host_sibling_after(parent)
+    };
     for &fiber_id in targets.iter().rev() {
         let Some(host) = reconciler.arena[fiber_id].host_id else {
             continue;

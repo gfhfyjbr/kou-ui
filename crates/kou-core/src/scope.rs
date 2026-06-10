@@ -38,8 +38,8 @@ impl std::fmt::Debug for HookSlot {
 pub struct HookStorage {
     slots: Vec<HookSlot>,
     /// Number of hooks consumed during the current render — reset before each
-    /// render, validated on completion (debug-only by default; the check is
-    /// cheap and runs always for now).
+    /// render, validated on completion (the check is cheap and runs in all
+    /// build profiles).
     cursor: usize,
     /// Number of hooks observed during the previous completed render. `None`
     /// on the very first render of the owning component.
@@ -51,19 +51,30 @@ impl HookStorage {
         self.cursor = 0;
     }
 
-    /// Finalize the current render. Panics (in debug builds) if the hook
-    /// count differs from the previous render — that always means the
-    /// component took a different code path through its hook calls.
+    /// Finalize the current render. Panics if the hook count differs from
+    /// the previous render — that always means the component took a
+    /// different code path through its hook calls.
     pub fn end_render(&mut self) -> usize {
         let count = self.cursor;
         if let Some(previous) = self.last_count {
-            debug_assert_eq!(
+            assert_eq!(
                 previous, count,
                 "rules of hooks violation: previous render used {previous} hooks, current used {count}"
             );
         }
         self.last_count = Some(count);
         count
+    }
+
+    /// Finalize a render that panicked partway through its hook calls.
+    ///
+    /// The cursor holds a partial count that says nothing about the
+    /// component's hook order, so it must neither be validated against nor
+    /// recorded as `last_count` — otherwise the *next* (successful) render
+    /// would trip the rules-of-hooks assert and turn one recoverable panic
+    /// into a crash.
+    pub fn end_render_aborted(&mut self) {
+        self.cursor = 0;
     }
 
     pub fn cursor(&self) -> usize {
@@ -92,7 +103,7 @@ impl HookStorage {
             panic!("hook cursor {} > slots.len() {}", index, self.slots.len());
         } else {
             let slot = &self.slots[index];
-            debug_assert!(
+            assert!(
                 slot.type_id == new_type,
                 "rules of hooks violation at slot #{index}: previous render produced `{}`, current render produced `{}` — did you call a hook conditionally?",
                 slot.type_name,

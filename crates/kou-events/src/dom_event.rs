@@ -65,6 +65,21 @@ pub enum DomEvent<Id> {
 }
 
 impl<Id: Copy + Eq + core::fmt::Debug + 'static> DomEvent<Id> {
+    /// The node the event was originally dispatched at, or `None` for
+    /// [`DomEvent::Window`] — window-level events carry no node target.
+    pub fn try_target(&self) -> Option<Id> {
+        match self {
+            DomEvent::Window(_) => None,
+            _ => Some(self.target()),
+        }
+    }
+
+    /// The node the event was originally dispatched at.
+    ///
+    /// # Panics
+    ///
+    /// Panics on [`DomEvent::Window`] — use [`Self::try_target`] when the
+    /// event may be window-level.
     pub fn target(&self) -> Id {
         match self {
             DomEvent::Pointer(e) => e.target,
@@ -94,6 +109,21 @@ impl<Id: Copy + Eq + core::fmt::Debug + 'static> DomEvent<Id> {
         }
     }
 
+    /// The node whose listener is currently running, or `None` for
+    /// [`DomEvent::Window`].
+    pub fn try_current_target(&self) -> Option<Id> {
+        match self {
+            DomEvent::Window(_) => None,
+            _ => Some(self.current_target()),
+        }
+    }
+
+    /// The node whose listener is currently running.
+    ///
+    /// # Panics
+    ///
+    /// Panics on [`DomEvent::Window`] — use [`Self::try_current_target`]
+    /// when the event may be window-level.
     pub fn current_target(&self) -> Id {
         match self {
             DomEvent::Pointer(e) => e.current_target,
@@ -120,6 +150,53 @@ impl<Id: Copy + Eq + core::fmt::Debug + 'static> DomEvent<Id> {
             DomEvent::Window(_) => panic!("DomEvent::Window has no node target"),
             DomEvent::Mounted(e) => e.current_target,
             DomEvent::Custom(e) => e.current_target,
+        }
+    }
+
+    /// Point [`Self::current_target`] at the node whose listeners are about
+    /// to run. Called by the dispatcher before each node's listeners are
+    /// invoked during capture/target/bubble walks. No-op for
+    /// [`DomEvent::Window`].
+    pub fn set_current_target(&mut self, id: Id) {
+        match self {
+            DomEvent::Pointer(e) => e.current_target = id,
+            DomEvent::Mouse(e) => e.current_target = id,
+            DomEvent::Click(e) => e.current_target = id,
+            DomEvent::Wheel(e) => e.current_target = id,
+            DomEvent::Touch(e) => e.current_target = id,
+            DomEvent::Keyboard(e) => e.current_target = id,
+            DomEvent::Input(e) => e.current_target = id,
+            DomEvent::Change(e) => e.current_target = id,
+            DomEvent::BeforeInput(e) => e.current_target = id,
+            DomEvent::Composition(e) => e.current_target = id,
+            DomEvent::Form(e) => e.current_target = id,
+            DomEvent::Focus(e) => e.current_target = id,
+            DomEvent::Selection(e) => e.current_target = id,
+            DomEvent::Clipboard(e) => e.current_target = id,
+            DomEvent::Drag(e) => e.current_target = id,
+            DomEvent::Scroll(e) => e.current_target = id,
+            DomEvent::Animation(e) => e.current_target = id,
+            DomEvent::Transition(e) => e.current_target = id,
+            DomEvent::Toggle(e) => e.current_target = id,
+            DomEvent::Media(e) => e.current_target = id,
+            DomEvent::Resource(e) => e.current_target = id,
+            DomEvent::Window(_) => {}
+            DomEvent::Mounted(e) => e.current_target = id,
+            DomEvent::Custom(e) => e.current_target = id,
+        }
+    }
+
+    /// Whether this event participates in the bubble phase, derived from the
+    /// event kind (DOM semantics). `pointerenter`/`pointerleave`,
+    /// `mouseenter`/`mouseleave` and `focus`/`blur` are delivered to the
+    /// target only; everything else bubbles. (`focusin`/`focusout` are the
+    /// bubbling counterparts of `focus`/`blur`.)
+    pub fn bubbles(&self) -> bool {
+        match self {
+            DomEvent::Pointer(e) => !matches!(e.kind, PointerKind::Enter | PointerKind::Leave),
+            DomEvent::Mouse(e) => !matches!(e.kind, MouseKind::Enter | MouseKind::Leave),
+            DomEvent::Focus(e) => !matches!(e.kind, FocusKind::Focus | FocusKind::Blur),
+            _ => true,
         }
     }
 
@@ -163,12 +240,12 @@ impl<Id: Copy + Eq + core::fmt::Debug + 'static> DomEvent<Id> {
         self.meta().propagation_stopped.set(true);
     }
 
-    /// Stop the event from reaching any further listeners (within the
-    /// current target *and* up the tree). Currently the framework only
-    /// flips the same flag as `stop_propagation` — the reconciler stops the
-    /// walk as soon as it sees it.
+    /// Stop the event from reaching any further listeners — the remaining
+    /// listeners on the current target *and* everything up the tree.
     pub fn stop_immediate_propagation(&self) {
-        self.meta().propagation_stopped.set(true);
+        let meta = self.meta();
+        meta.propagation_stopped.set(true);
+        meta.immediate_stopped.set(true);
     }
 
     pub fn kind(&self) -> EventKind {

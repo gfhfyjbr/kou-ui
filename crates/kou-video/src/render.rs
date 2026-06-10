@@ -27,8 +27,9 @@ use crate::frame::Frame;
 /// have to import [`kou_tui::pixmap::PixmapMode`] directly.
 ///
 /// Variants map 1:1 to [`PixmapMode`].
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum RenderMode {
+    #[default]
     HalfBlock,
     AsciiGradient,
     ColoredAscii,
@@ -36,12 +37,6 @@ pub enum RenderMode {
     /// resolution of the four modes, one foreground colour per cell.
     /// Best for line art and luma-dominated content.
     Braille,
-}
-
-impl Default for RenderMode {
-    fn default() -> Self {
-        Self::HalfBlock
-    }
 }
 
 impl RenderMode {

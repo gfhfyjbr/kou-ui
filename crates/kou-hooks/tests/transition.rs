@@ -84,6 +84,42 @@ fn use_transition_flips_pending_around_concurrent_drain() {
     assert!(!IS_PENDING.with(|c| c.get()));
 }
 
+/// Regression: a panic inside the transition body must not leave
+/// `is_pending` stuck at `true` — the off-flip is enqueued by a drop guard
+/// that runs even on unwind.
+#[test]
+fn use_transition_recovers_when_body_panics() {
+    reset();
+    let mut rec = Reconciler::new(NoOpRenderer::new());
+    rec.mount(component(transition_app));
+
+    let start = START
+        .with(|c| {
+            let v = c.take();
+            c.set(v.clone());
+            v
+        })
+        .unwrap();
+
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        start.run(|| panic!("boom in transition body"));
+    }));
+    assert!(result.is_err(), "the body's panic must propagate");
+
+    // The sync "pending=true" flip still lands…
+    rec.tick();
+    assert!(IS_PENDING.with(|c| c.get()));
+
+    // …and the transition-lane off-flip was enqueued despite the unwind,
+    // so draining the concurrent lane releases the pending state.
+    rec.tick_concurrent(WorkBudget::unlimited());
+    rec.tick();
+    assert!(
+        !IS_PENDING.with(|c| c.get()),
+        "is_pending must flip back off even when the body panicked"
+    );
+}
+
 // ── use_deferred_value ────────────────────────────────────────────────────
 
 fn deferred_app() -> Element {

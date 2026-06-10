@@ -63,7 +63,7 @@ where
         if changed && let Some(host_id) = host {
             self.push_mutation(Mutation::SetStyle {
                 id: host_id,
-                style: new_style,
+                style: Box::new(new_style),
             });
         }
     }

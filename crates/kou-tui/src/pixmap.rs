@@ -101,19 +101,20 @@ pub struct Pixmap {
 impl Pixmap {
     /// Sample one pixel. Returns black-transparent when out of bounds —
     /// the renderer downsamples near the edges and shouldn't have to
-    /// special-case the corners.
+    /// special-case the corners. The same fallback covers an `rgba`
+    /// buffer shorter than `width * height * 4`: every field is `pub`,
+    /// so a malformed pixmap must degrade gracefully instead of
+    /// panicking deep inside paint.
     #[inline]
     pub fn pixel(&self, x: u32, y: u32) -> [u8; 4] {
         if x >= self.width || y >= self.height {
             return [0, 0, 0, 0];
         }
-        let i = ((y * self.width + x) * 4) as usize;
-        [
-            self.rgba[i],
-            self.rgba[i + 1],
-            self.rgba[i + 2],
-            self.rgba[i + 3],
-        ]
+        let i = (y as usize * self.width as usize + x as usize) * 4;
+        match self.rgba.get(i..i + 4) {
+            Some(px) => [px[0], px[1], px[2], px[3]],
+            None => [0, 0, 0, 0],
+        }
     }
 
     /// Quantisation mask derived from [`quantize_bits`](Self::quantize_bits).
@@ -132,5 +133,28 @@ impl Pixmap {
     /// a host node via [`ElementBuilder::attr`](kou_core::ElementBuilder::attr).
     pub fn attach(self) -> AttrValue {
         AttrValue::Any(Rc::new(self))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pixel_tolerates_short_rgba_buffer() {
+        // All fields are `pub`, so a buffer shorter than
+        // `width * height * 4` must read as transparent instead of
+        // panicking mid-paint.
+        let pix = Pixmap {
+            width: 2,
+            height: 2,
+            rgba: vec![1, 2, 3, 4], // 1 of the 4 advertised pixels
+            mode: PixmapMode::HalfBlock,
+            ascii_ramp: " .:#",
+            quantize_bits: 8,
+        };
+        assert_eq!(pix.pixel(0, 0), [1, 2, 3, 4]);
+        assert_eq!(pix.pixel(1, 1), [0, 0, 0, 0]); // short read
+        assert_eq!(pix.pixel(5, 0), [0, 0, 0, 0]); // out of bounds
     }
 }

@@ -17,7 +17,7 @@
 
 use std::cell::RefCell;
 use std::rc::Rc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use kou_core::{Element, component, div, provide};
 use kou_hooks::{use_animation_frame_when, use_context, use_ref, use_state};
@@ -283,7 +283,7 @@ fn ascii_video_inner() -> Element {
         use_animation_frame_when(cfg.playing, move |_elapsed_ms| {
             let interval_ms = inter_frame_delay(fps, &current_frame_for_cb);
             let waited = last_advance_for_cb.borrow().elapsed().as_secs_f64() * 1000.0;
-            if waited >= interval_ms {
+            if let Some(overshoot_ms) = pacing_advance(waited, interval_ms) {
                 let next_frame = {
                     let mut s = source.borrow_mut();
                     let mut f = s.next_frame();
@@ -295,7 +295,13 @@ fn ascii_video_inner() -> Element {
                 };
                 if let Some(frame) = next_frame {
                     current_frame_for_cb.set(Some(frame));
-                    last_advance_for_cb.set(Instant::now());
+                    // Backdate the playhead by the overshoot instead of
+                    // resetting it to `now`: the host only ticks every
+                    // ~16 ms, so discarding the overshoot rounds every
+                    // interval up to a whole tick and plays fps(60) at
+                    // roughly half speed.
+                    last_advance_for_cb
+                        .set(Instant::now() - Duration::from_secs_f64(overshoot_ms / 1000.0));
                 }
             }
             // Always re-arm the frame loop. See the note above.
@@ -339,6 +345,22 @@ fn inter_frame_delay(fps: Fps, current_frame: &kou_hooks::Ref<Option<Frame>>) ->
             .map(|f| f.delay_ms.max(10) as f64)
             .unwrap_or(66.0),
     }
+}
+
+/// Pure pacing decision: given how long we have `waited_ms` since the
+/// last advance and the configured `interval_ms`, return `None` to keep
+/// holding the current frame, or `Some(overshoot_ms)` to advance.
+///
+/// The overshoot — how far past the interval the host tick landed — is
+/// carried into the next period by the caller, so the ~16 ms tick
+/// granularity doesn't round every interval up to a whole tick. It is
+/// clamped to one interval so a long stall (window hidden, debugger,
+/// slow decode) can't trigger a burst of catch-up frames afterwards.
+fn pacing_advance(waited_ms: f64, interval_ms: f64) -> Option<f64> {
+    if waited_ms < interval_ms {
+        return None;
+    }
+    Some((waited_ms - interval_ms).clamp(0.0, interval_ms))
 }
 
 /// Decide how many terminal cells we render to.
@@ -397,4 +419,53 @@ fn fit_grid_to_terminal(frame: &Frame, fraction: f32) -> (u32, u32) {
     }
     let cols_from_height = (budget_rows as f32 / target_rows_per_col).floor() as u32;
     (cols_from_height.max(1), budget_rows)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::pacing_advance;
+
+    #[test]
+    fn holds_until_interval_elapses() {
+        assert_eq!(pacing_advance(10.0, 16.0), None);
+        assert_eq!(pacing_advance(15.9, 16.0), None);
+    }
+
+    #[test]
+    fn advance_carries_the_overshoot() {
+        assert_eq!(pacing_advance(16.0, 16.0), Some(0.0));
+        assert_eq!(pacing_advance(20.0, 16.0), Some(4.0));
+    }
+
+    #[test]
+    fn overshoot_is_clamped_to_one_interval() {
+        // A 200 ms stall must not bank 11 intervals of catch-up frames.
+        assert_eq!(pacing_advance(200.0, 16.0), Some(16.0));
+    }
+
+    /// Regression: a 60 fps video driven by a ~16 ms host tick. With the
+    /// overshoot carried into the next period the long-run rate stays at
+    /// ~60 fps; the old reset-to-`now` pacing rounded every interval up
+    /// to two ticks and played at ~31 fps (half speed).
+    #[test]
+    fn sixty_fps_on_sixteen_ms_ticks_does_not_halve() {
+        let interval_ms = 1000.0 / 60.0;
+        let tick_ms = 16.0;
+        let mut now_ms = 0.0_f64;
+        let mut last_advance_ms = 0.0_f64;
+        let mut advanced = 0u32;
+        for _ in 0..600 {
+            now_ms += tick_ms;
+            if let Some(overshoot_ms) = pacing_advance(now_ms - last_advance_ms, interval_ms) {
+                advanced += 1;
+                last_advance_ms = now_ms - overshoot_ms;
+            }
+        }
+        // 600 ticks × 16 ms = 9.6 s → ideal is ~576 frames; the old
+        // behaviour managed only ~300.
+        assert!(
+            (550..=600).contains(&advanced),
+            "advanced {advanced} frames over 9.6 s, expected ~576"
+        );
+    }
 }

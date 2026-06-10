@@ -78,8 +78,19 @@ impl SchedulerRuntime for SyncRuntime {
     }
 }
 
-/// `Box<dyn SchedulerRuntime>` debug helper.
-pub(crate) struct DynRuntime(pub Box<dyn SchedulerRuntime>);
+/// `Rc<dyn SchedulerRuntime>` debug helper.
+///
+/// Stored as an `Rc` (not a `Box`) so callers can clone the adapter out of
+/// the runtime's `RefCell` borrow *before* invoking it — inline runtimes
+/// like [`SyncRuntime`] run the callback immediately, and that callback may
+/// legitimately need to borrow the runtime mutably (e.g. a setter).
+pub(crate) struct DynRuntime(pub std::rc::Rc<dyn SchedulerRuntime>);
+
+impl Clone for DynRuntime {
+    fn clone(&self) -> Self {
+        Self(self.0.clone())
+    }
+}
 
 impl fmt::Debug for DynRuntime {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {

@@ -73,15 +73,14 @@ pub enum Visibility {
 #[derive(Copy, Clone, Debug, PartialEq, Default)]
 #[non_exhaustive]
 pub enum BoxSizing {
-    /// "Defer to the renderer" — mirrors the user-agent stylesheet
-    /// pattern in browsers and Textual: form widgets (`Input`,
-    /// `TextArea`) opt into `border-box` so a declared height stays
-    /// the *outer* height once a border is added, while everything
-    /// else keeps the CSS-historical `content-box` semantics.
+    /// "Defer to the framework default" — which is **border-box**:
+    /// a declared width/height describes the *outer* box, padding and
+    /// border stay inside that budget (Tailwind / React Native /
+    /// Flutter conventions).
     ///
-    /// Layout engines that don't know the tag (`kou_layout::to_taffy`)
-    /// collapse `Auto` to `ContentBox`. The TUI / web renderers carry
-    /// the tag through and pick the right value per element.
+    /// `kou_layout::to_taffy` collapses `Auto` to `BorderBox`; only an
+    /// explicit [`BoxSizing::ContentBox`] opts into the CSS-historical
+    /// content-box semantics.
     #[default]
     Auto,
     ContentBox,

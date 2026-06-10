@@ -19,3 +19,4 @@ rustc-hash = { workspace = true }
 taffy      = { workspace = true }
 crossterm  = { workspace = true }
 thiserror  = { workspace = true }
+unicode-width = { workspace = true }

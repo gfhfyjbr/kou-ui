@@ -14,15 +14,24 @@ use crate::scope::{ScopeId, ScopeState};
 
 use super::Reconciler;
 
-/// How to attach the freshly-mounted subtree's top-level host node to its
+/// How to attach the freshly-mounted subtree's top-level host node(s) to the
 /// parent host node.
 ///
 /// `Append` (the default) emits `Mutation::AppendChild { parent, child }`
-/// for the new host. `Skip` leaves that to the caller — used by the keyed
-/// diff, which needs to decide between `AppendChild` and `InsertBefore`.
+/// for each new host. `Before(anchor)` emits
+/// `Mutation::InsertBefore { parent, new_child, anchor }` instead — used
+/// whenever the subtree must land at a specific position (mid-list
+/// replacement, mounts under a fragment/component that has host siblings
+/// after it). `Skip` leaves attachment to the caller — used by the keyed
+/// diff, which places every target explicitly afterwards.
+///
+/// Fragments, components and context providers have no host node of their
+/// own, so they forward the strategy to every child — inserting several
+/// children before the same anchor preserves their relative order.
 #[derive(Copy, Clone, Eq, PartialEq, Debug)]
 pub(super) enum Attach {
     Append,
+    Before(HostId),
     Skip,
 }
 
@@ -55,9 +64,13 @@ where
         match element {
             Element::Host(boxed) => self.mount_host(*boxed, parent_fiber, parent_host, attach),
             Element::Text(value) => self.mount_text(value, parent_fiber, parent_host, attach),
-            Element::Component(boxed) => self.mount_component(*boxed, parent_fiber, parent_host),
-            Element::Fragment(children) => self.mount_fragment(children, parent_fiber, parent_host),
-            Element::Context(boxed) => self.mount_context(*boxed, parent_fiber, parent_host),
+            Element::Component(boxed) => {
+                self.mount_component(*boxed, parent_fiber, parent_host, attach)
+            }
+            Element::Fragment(children) => {
+                self.mount_fragment(children, parent_fiber, parent_host, attach)
+            }
+            Element::Context(boxed) => self.mount_context(*boxed, parent_fiber, parent_host, attach),
             // Comments materialise as text nodes with a marker prefix; the
             // host doesn't distinguish them yet.
             Element::Comment(text) => {
@@ -112,7 +125,7 @@ where
         });
         self.push_mutation(Mutation::SetStyle {
             id: host,
-            style: style.clone(),
+            style: Box::new(style.clone()),
         });
         for (name, value) in &style_overrides {
             self.push_mutation(Mutation::SetStyleProperty {
@@ -155,11 +168,17 @@ where
                 options,
             });
         }
-        if attach == Attach::Append {
-            self.push_mutation(Mutation::AppendChild {
+        match attach {
+            Attach::Append => self.push_mutation(Mutation::AppendChild {
                 parent: parent_host,
                 child: host,
-            });
+            }),
+            Attach::Before(anchor) => self.push_mutation(Mutation::InsertBefore {
+                parent: parent_host,
+                new_child: host,
+                anchor,
+            }),
+            Attach::Skip => {}
         }
 
         if let Some(ref node_ref) = node_ref {
@@ -204,11 +223,17 @@ where
             id: host,
             text: value.clone(),
         });
-        if attach == Attach::Append {
-            self.push_mutation(Mutation::AppendChild {
+        match attach {
+            Attach::Append => self.push_mutation(Mutation::AppendChild {
                 parent: parent_host,
                 child: host,
-            });
+            }),
+            Attach::Before(anchor) => self.push_mutation(Mutation::InsertBefore {
+                parent: parent_host,
+                new_child: host,
+                anchor,
+            }),
+            Attach::Skip => {}
         }
         let mut fiber = Fiber::new(FiberKind::Text { value }, None);
         fiber.host_id = Some(host);
@@ -223,6 +248,7 @@ where
         element: ComponentElement,
         parent_fiber: Option<FiberId>,
         parent_host: HostId,
+        attach: Attach,
     ) -> FiberId {
         let ComponentElement {
             type_id,
@@ -246,8 +272,12 @@ where
         fiber.parent = parent_fiber;
         let id = self.arena.insert(fiber);
 
-        let rendered = self.run_component_for(id, scope, &render);
-        let child_id = self.create_and_commit(rendered, Some(id), parent_host);
+        // A first render has no previous output to preserve — a panicking
+        // component mounts as an empty fragment.
+        let rendered = self
+            .run_component_for(id, scope, &render)
+            .unwrap_or_else(|| Element::Fragment(Vec::new()));
+        let child_id = self.create_subtree(rendered, Some(id), parent_host, attach);
         self.link_children(id, &[child_id]);
         id
     }
@@ -257,13 +287,14 @@ where
         children: Vec<Element>,
         parent_fiber: Option<FiberId>,
         parent_host: HostId,
+        attach: Attach,
     ) -> FiberId {
         let mut fiber = Fiber::new(FiberKind::Fragment, None);
         fiber.parent = parent_fiber;
         let id = self.arena.insert(fiber);
         let mut child_ids = Vec::with_capacity(children.len());
         for child in children {
-            child_ids.push(self.create_and_commit(child, Some(id), parent_host));
+            child_ids.push(self.create_subtree(child, Some(id), parent_host, attach));
         }
         self.link_children(id, &child_ids);
         id
@@ -274,6 +305,7 @@ where
         element: ContextElement,
         parent_fiber: Option<FiberId>,
         parent_host: HostId,
+        attach: Attach,
     ) -> FiberId {
         let ContextElement {
             type_id,
@@ -294,7 +326,7 @@ where
         let id = self.arena.insert(fiber);
         let mut child_ids = Vec::with_capacity(children.len());
         for child in children {
-            child_ids.push(self.create_and_commit(child, Some(id), parent_host));
+            child_ids.push(self.create_subtree(child, Some(id), parent_host, attach));
         }
         self.link_children(id, &child_ids);
         id
@@ -303,16 +335,17 @@ where
     /// Install a fresh hook cursor for `scope` and invoke `render_fn` under
     /// the active-render thread-local.
     ///
-    /// A render panic is caught, logged, and turned into an empty
-    /// `Fragment` so the rest of the tree keeps working. The fiber is
-    /// tagged with [`FiberFlags::DID_ERROR`] for later `<ErrorBoundary>`
-    /// handling (Phase 4).
+    /// A render panic is caught and logged, the fiber is tagged with
+    /// [`FiberFlags::DID_ERROR`] for later `<ErrorBoundary>` handling
+    /// (Phase 4), and `None` is returned. Callers decide what that means:
+    /// a re-render keeps the previous subtree on screen, an initial mount
+    /// falls back to an empty fragment.
     pub(crate) fn run_component_for(
         &mut self,
         fiber_id: FiberId,
         scope: ScopeId,
         render_fn: &Rc<dyn Fn() -> Element>,
-    ) -> Element {
+    ) -> Option<Element> {
         self.prepare_contexts_for_fiber(fiber_id);
         self.unsubscribe_scope_from_providers(scope);
         {
@@ -332,19 +365,26 @@ where
         let outcome = with_active_render(context, move || render());
         {
             let mut runtime = self.runtime.inner.borrow_mut();
-            runtime
+            let hooks = &mut runtime
                 .scopes
                 .get_mut(scope)
                 .expect("scope present")
-                .hooks
-                .end_render();
+                .hooks;
+            // A panicked render leaves a partial hook count behind —
+            // validating or recording it would turn the recoverable panic
+            // into a rules-of-hooks crash on the next render.
+            if outcome.is_ok() {
+                hooks.end_render();
+            } else {
+                hooks.end_render_aborted();
+            }
         }
         self.flush_pending_subscriptions();
 
         match outcome {
             Ok(element) => {
                 self.arena[fiber_id].flags.remove(FiberFlags::DID_ERROR);
-                element
+                Some(element)
             }
             Err(payload) => {
                 let debug_name = match &self.arena[fiber_id].kind {
@@ -354,7 +394,7 @@ where
                 let message = panic_message(&*payload);
                 eprintln!("kou-ui: component `{debug_name}` panicked: {message}");
                 self.flag_and_bubble(fiber_id, FiberFlags::DID_ERROR);
-                Element::Fragment(Vec::new())
+                None
             }
         }
     }

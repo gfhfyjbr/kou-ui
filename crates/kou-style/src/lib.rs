@@ -37,7 +37,7 @@ pub use border::{BorderEdges, BorderRadius, BorderRadiusValue, BorderSide, Borde
 pub use color::{Color, ParseColorError};
 pub use cursor::{Cursor, PointerEventsMode, TouchAction, TouchActionFlags, UserSelect};
 pub use dimension::{CalcExpr, Dimension, DimensionAuto};
-pub use edges::{Edges, EdgesAuto, EdgesF32, GapSize};
+pub use edges::{EdgeZero, Edges, EdgesAuto, EdgesF32, GapSize};
 pub use enums::{
     AlignContent, AlignItems, AlignSelf, Appearance, AspectRatio, BorderCollapse, BoxSizing,
     BreakBetween, BreakInside, CaptionSide, Clear, ClipPath, ColumnFill, ColumnSpan, Contain,

@@ -47,30 +47,67 @@ impl<T: Clone> Edges<T> {
         }
     }
 
-    /// Horizontal axis only (left + right), other sides default.
+    /// Horizontal axis only (left + right), other sides **zero**.
+    ///
+    /// Deliberately not `T::default()`: for [`Dimension`] /
+    /// [`DimensionAuto`] the default is `Auto`, which for margins
+    /// would silently auto-center the untouched axis.
     pub fn horizontal(h: T) -> Self
     where
-        T: Default,
+        T: EdgeZero,
     {
         Self {
-            top: T::default(),
-            bottom: T::default(),
+            top: T::edge_zero(),
+            bottom: T::edge_zero(),
             left: h.clone(),
             right: h,
         }
     }
 
-    /// Vertical axis only (top + bottom), other sides default.
+    /// Vertical axis only (top + bottom), other sides **zero**.
+    ///
+    /// See [`Edges::horizontal`] for why the unset sides are zero
+    /// rather than `T::default()`.
     pub fn vertical(v: T) -> Self
     where
-        T: Default,
+        T: EdgeZero,
     {
         Self {
-            left: T::default(),
-            right: T::default(),
+            left: T::edge_zero(),
+            right: T::edge_zero(),
             top: v.clone(),
             bottom: v,
         }
+    }
+}
+
+/// The "unset side" filler used by [`Edges::horizontal`] /
+/// [`Edges::vertical`].
+///
+/// `T::default()` is the wrong filler for the dimension types — their
+/// `Default` is `Auto`, and an `Auto` margin on the untouched axis
+/// vertically centers the box. This trait pins the filler to a true
+/// "no offset" zero.
+pub trait EdgeZero {
+    /// The zero / "no offset" value for this edge type.
+    fn edge_zero() -> Self;
+}
+
+impl EdgeZero for Dimension {
+    fn edge_zero() -> Self {
+        Dimension::Length(0.0)
+    }
+}
+
+impl EdgeZero for DimensionAuto {
+    fn edge_zero() -> Self {
+        DimensionAuto::Value(Dimension::Length(0.0))
+    }
+}
+
+impl EdgeZero for f32 {
+    fn edge_zero() -> Self {
+        0.0
     }
 }
 

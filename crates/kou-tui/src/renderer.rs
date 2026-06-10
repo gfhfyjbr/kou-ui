@@ -283,6 +283,20 @@ impl TuiRenderer {
     pub fn new(options: LaunchOptions) -> Result<Self, LaunchError> {
         let mut stdout = io::stdout();
         terminal::enable_raw_mode()?;
+        // Every step past raw mode must unwind on failure — a bare `?`
+        // here would hand the user back a shell stuck in raw mode (and
+        // possibly trapped in the alternate screen).
+        if let Err(err) = Self::claim_terminal(&mut stdout, &options) {
+            Self::restore_terminal(&mut stdout, &options);
+            return Err(err.into());
+        }
+        Ok(Self::new_headless(options))
+    }
+
+    /// Terminal setup past raw mode: alternate screen, cursor, mouse
+    /// capture, kitty keyboard protocol. Split out of [`new`](Self::new)
+    /// so a failure mid-way can be unwound by [`restore_terminal`].
+    fn claim_terminal(stdout: &mut Stdout, options: &LaunchOptions) -> io::Result<()> {
         if options.alternate_screen {
             execute!(stdout, terminal::EnterAlternateScreen)?;
         }
@@ -298,8 +312,30 @@ impl TuiRenderer {
             stdout,
             cev::PushKeyboardEnhancementFlags(cev::KeyboardEnhancementFlags::REPORT_EVENT_TYPES)
         );
+        Ok(())
+    }
 
-        Ok(Self {
+    /// Best-effort teardown mirroring [`claim_terminal`](Self::claim_terminal)
+    /// plus raw mode. Every step is `let _ =`, so it's safe to call no
+    /// matter how far the setup got — and idempotent, so `shutdown`
+    /// running after an already-unwound error path is harmless.
+    fn restore_terminal(stdout: &mut Stdout, options: &LaunchOptions) {
+        let _ = execute!(stdout, cev::PopKeyboardEnhancementFlags);
+        if options.enable_mouse {
+            let _ = execute!(stdout, cev::DisableMouseCapture);
+        }
+        if options.alternate_screen {
+            let _ = execute!(stdout, terminal::LeaveAlternateScreen);
+        }
+        let _ = execute!(stdout, cursor::Show);
+        let _ = terminal::disable_raw_mode();
+    }
+
+    /// Renderer state without any terminal mutation — [`new`](Self::new)
+    /// layers the raw-mode/alternate-screen setup on top, and tests use
+    /// this directly to drive the node tree headlessly.
+    fn new_headless(options: LaunchOptions) -> Self {
+        Self {
             nodes: FxHashMap::default(),
             taffy: TaffyTree::new(),
             root: ROOT_ID,
@@ -320,8 +356,8 @@ impl TuiRenderer {
             paced_frame_pending: false,
             next_timer_deadline: None,
             options,
-            stdout,
-        })
+            stdout: io::stdout(),
+        }
     }
 
     /// Tell the renderer "I expect a frame within `poll_timeout` — keep
@@ -368,21 +404,15 @@ impl TuiRenderer {
         // Wake no later than the earliest parked timer — a due timer
         // shouldn't have to wait out the rest of a full idle poll.
         match self.next_timer_deadline {
-            Some(deadline) => base.min(deadline.saturating_duration_since(std::time::Instant::now())),
+            Some(deadline) => {
+                base.min(deadline.saturating_duration_since(std::time::Instant::now()))
+            }
             None => base,
         }
     }
 
     pub fn shutdown(&mut self) -> Result<(), LaunchError> {
-        let _ = execute!(self.stdout, cev::PopKeyboardEnhancementFlags);
-        if self.options.enable_mouse {
-            let _ = execute!(self.stdout, cev::DisableMouseCapture);
-        }
-        if self.options.alternate_screen {
-            let _ = execute!(self.stdout, terminal::LeaveAlternateScreen);
-        }
-        let _ = execute!(self.stdout, cursor::Show);
-        let _ = terminal::disable_raw_mode();
+        Self::restore_terminal(&mut self.stdout, &self.options);
         Ok(())
     }
 
@@ -468,17 +498,25 @@ impl TuiRenderer {
         // current text length and (cascaded) font_size / weight.
         let ids: Vec<HostId> = self.nodes.keys().copied().collect();
         for id in ids {
-            let (taffy_id, text_chars) = {
+            let (taffy_id, text_chars, text_width) = {
                 let Some(node) = self.nodes.get(&id) else {
                     continue;
                 };
                 let Some(text) = &node.text else { continue };
                 let Some(tid) = node.taffy else { continue };
-                (tid, text.chars().count())
+                (tid, text.chars().count(), text_cells(text))
             };
             let font_size = self.inherited_font_size(id).unwrap_or(1.0);
             let bold = self.inherited_bold(id);
-            let (w, h) = text_extent(text_chars, font_size, bold);
+            // Plain text occupies its *display* width (wide CJK/emoji
+            // glyphs take two cells); the bitmap font renders one
+            // fixed-size glyph per char, so it measures in chars.
+            let measure = if glyph_scale(Some(font_size)).is_some() {
+                text_chars
+            } else {
+                text_width
+            };
+            let (w, h) = text_extent(measure, font_size, bold);
             let tag = self.nodes[&id].tag;
             let style = self.nodes[&id].style.clone();
             let mut taffy_style = taffy_style_for(&style, tag);
@@ -768,7 +806,7 @@ impl TuiRenderer {
                 .unwrap_or(TextAlign::Start);
             match glyph_scale(font_size) {
                 None => {
-                    let text_width = text.chars().count() as f32;
+                    let text_width = text_cells(text) as f32;
                     let dx = text_align_offset(align, w, text_width);
                     buf.draw_text((x + dx) as i32, y as i32, text, fg, bg);
                 }
@@ -883,6 +921,7 @@ impl TuiRenderer {
     /// Text inputs follow real-input UX: content is **left-aligned**
     /// and **vertically centred** inside the padding box. The caret
     /// rides along with the value when the input is focused.
+    #[allow(clippy::too_many_arguments)]
     fn draw_input_decor(
         &self,
         node: &TuiNode,
@@ -983,15 +1022,26 @@ impl TuiRenderer {
                 // rightmost cell. Placeholder text doesn't scroll (no
                 // caret to track), it just gets clipped.
                 let focused_here = self.focused == Some(self.id_of(node));
-                let value_chars = raw_value.chars().count();
-                let scroll = if focused_here && !dimmed {
+                // Width-aware scroll: drop leading characters until what
+                // remains fits the content box. Wide glyphs (CJK, emoji)
+                // count double, so both the skip and the caret column are
+                // computed in display cells, not chars.
+                let (scroll, visible_cells) = if focused_here && !dimmed {
                     // One cell is reserved for the caret itself; without
                     // this subtraction the caret would sit on the clip
                     // boundary and get culled by `cell_mut`.
                     let max_value_visible = (inner_w_cells as usize).saturating_sub(1);
-                    value_chars.saturating_sub(max_value_visible)
+                    let mut scroll = 0usize;
+                    let mut remaining = text_cells(&text);
+                    let mut chars = text.chars();
+                    while remaining > max_value_visible {
+                        let Some(ch) = chars.next() else { break };
+                        remaining = remaining.saturating_sub(char_cells(ch));
+                        scroll += 1;
+                    }
+                    (scroll, remaining)
                 } else {
-                    0
+                    (0, 0)
                 };
 
                 if !text.is_empty() {
@@ -1022,17 +1072,21 @@ impl TuiRenderer {
                 // terminal text input and survives bold/underline
                 // styling on the row.
                 if focused_here && !is_password {
-                    // `value_chars.saturating_sub(scroll)` is in
-                    // `[0, inner_w_cells - 1]` by construction — see the
-                    // `scroll` computation — so the caret never collides
-                    // with the clip's right edge. The clip still catches
-                    // the degenerate `inner_w_cells == 1` corner case.
-                    let caret_col = inner_x as i32 + value_chars.saturating_sub(scroll) as i32;
+                    // `visible_cells` is in `[0, inner_w_cells - 1]` by
+                    // construction — see the `scroll` computation — so
+                    // the caret never collides with the clip's right
+                    // edge. The clip still catches the degenerate
+                    // `inner_w_cells == 1` corner case.
+                    let caret_col = inner_x as i32 + visible_cells as i32;
                     if let Some(cell) = buf.cell_mut(caret_col, text_y as i32) {
                         // The cursor cell shows the character currently
                         // under it (a space when we're sitting past the
                         // last char) with inverted style.
-                        let under_char = if dimmed { ' ' } else { cell.ch };
+                        let under_char = if dimmed || cell.ch == WIDE_CONT {
+                            ' '
+                        } else {
+                            cell.ch
+                        };
                         let cursor_bg = scale_alpha(
                             node.style.caret_color.unwrap_or(Color::rgb(220, 220, 220)),
                             opacity,
@@ -1509,8 +1563,11 @@ impl TuiRenderer {
                     && press_btn == button
                     && press_target == release_id
                 {
-                    self.pending_events
-                        .push(DomEvent::Click(ClickEvent::new(target, button, mods)));
+                    let mut click = ClickEvent::new(target, button, mods);
+                    // `new` zeroes the coordinates; fill in the release
+                    // position so `client_x` / `client_y` are usable.
+                    (click.client_x, click.client_y) = pos;
+                    self.pending_events.push(DomEvent::Click(click));
                 }
                 // Mirror of the mouse-down branch — clear the pressed
                 // tint by repainting now that `last_press` is gone.
@@ -1746,13 +1803,19 @@ impl TuiRenderer {
             }
         }
 
-        self.pending_events
-            .push(DomEvent::Keyboard(KeyboardEvent::new_minimal(
-                kou_kind,
-                target,
-                key,
-                translate_modifiers(ke.modifiers),
-            )));
+        let mut modifiers = translate_modifiers(ke.modifiers);
+        if matches!(ke.code, cev::KeyCode::BackTab) {
+            // BackTab is the terminal's encoding of Shift+Tab, but the
+            // SHIFT modifier isn't always reported alongside it — add
+            // it so the event reads as `Key::Tab` + shift everywhere.
+            modifiers |= Modifiers::SHIFT;
+        }
+        let mut event = KeyboardEvent::new_minimal(kou_kind, target, key, modifiers);
+        // crossterm distinguishes auto-repeat key-downs (kitty
+        // protocol); surface that on the event instead of folding it
+        // into a plain Down.
+        event.repeat = ke.kind == cev::KeyEventKind::Repeat;
+        self.pending_events.push(DomEvent::Keyboard(event));
     }
 
     // ── focus management ──────────────────────────────────────────────
@@ -1977,9 +2040,29 @@ impl Renderer for TuiRenderer {
         let node = self.nodes.get(&id)?;
         let taffy_id = node.taffy?;
         let layout = self.taffy.layout(taffy_id).ok()?;
+        // taffy's `location` is parent-relative; the trait contract is
+        // *viewport* coordinates. Accumulate ancestor offsets the same
+        // way `draw_node` / `hit_test_rec` do: each ancestor contributes
+        // its own parent-relative location minus its scroll translation.
+        let mut x = layout.location.x;
+        let mut y = layout.location.y;
+        let mut current = node.parent;
+        while let Some(ancestor_id) = current {
+            let Some(ancestor) = self.nodes.get(&ancestor_id) else {
+                break;
+            };
+            if let Some(ancestor_taffy) = ancestor.taffy
+                && let Ok(ancestor_layout) = self.taffy.layout(ancestor_taffy)
+            {
+                let (sx, sy) = self.effective_scroll(ancestor_id, ancestor);
+                x += ancestor_layout.location.x - sx;
+                y += ancestor_layout.location.y - sy;
+            }
+            current = ancestor.parent;
+        }
         Some(Rect {
-            x: layout.location.x as f64,
-            y: layout.location.y as f64,
+            x: x as f64,
+            y: y as f64,
             width: layout.size.width as f64,
             height: layout.size.height as f64,
         })
@@ -2046,7 +2129,7 @@ impl TuiRenderer {
                 // `update_text_sizes` on the next `paint`.
                 let mut node = TuiNode::new_text(text.clone());
                 let mut style = taffy::Style::default();
-                style.size.width = taffy::Dimension::length(text.chars().count() as f32);
+                style.size.width = taffy::Dimension::length(text_cells(text) as f32);
                 style.size.height = taffy::Dimension::length(1.0);
                 let tnode = self.taffy.new_leaf(style).expect("taffy");
                 node.taffy = Some(tnode);
@@ -2149,7 +2232,7 @@ impl TuiRenderer {
             }
             Mutation::SetStyle { id, style } => {
                 if let Some(n) = self.nodes.get_mut(id) {
-                    n.style = style.clone();
+                    n.style = (**style).clone();
                     if let Some(t) = n.taffy {
                         let _ = self.taffy.set_style(t, taffy_style_for(style, n.tag));
                     }
@@ -2280,9 +2363,27 @@ impl TuiRenderer {
                 // parent, then drop the displaced subtree.
                 if let Some(parent_id) = self.nodes.get(id).and_then(|n| n.parent) {
                     if let Some(p) = self.nodes.get_mut(&parent_id) {
-                        let pos = p.children.iter().position(|c| c == id);
-                        p.children.retain(|c| c != replacement && c != id);
-                        let idx = pos.unwrap_or(p.children.len());
+                        // The slot index must be computed against the
+                        // *post-retain* list: the retain may drop two
+                        // entries (`id` plus a pre-existing `replacement`
+                        // before it), so an index captured beforehand can
+                        // overshoot `insert` and panic. Counting only the
+                        // kept entries in front of `id` gives the right
+                        // slot no matter where `replacement` sat.
+                        let mut idx = None;
+                        let mut kept = 0usize;
+                        p.children.retain(|c| {
+                            if c == id {
+                                idx.get_or_insert(kept);
+                                return false;
+                            }
+                            if c == replacement {
+                                return false;
+                            }
+                            kept += 1;
+                            true
+                        });
+                        let idx = idx.unwrap_or(p.children.len());
                         p.children.insert(idx, *replacement);
                     }
                     if let Some(c) = self.nodes.get_mut(replacement) {
@@ -2373,8 +2474,14 @@ fn translate_modifiers(m: cev::KeyModifiers) -> Modifiers {
     if m.contains(cev::KeyModifiers::ALT) {
         out |= Modifiers::ALT;
     }
-    if m.contains(cev::KeyModifiers::SUPER) {
+    // crossterm's SUPER is the Cmd/Win key, which the W3C model calls
+    // "Meta"; its META flag (kitty's actual Meta key) folds into the
+    // same bit since no app distinguishes them in practice.
+    if m.intersects(cev::KeyModifiers::SUPER | cev::KeyModifiers::META) {
         out |= Modifiers::META;
+    }
+    if m.contains(cev::KeyModifiers::HYPER) {
+        out |= Modifiers::HYPER;
     }
     out
 }
@@ -2393,8 +2500,14 @@ fn translate_key(c: cev::KeyCode) -> Key {
         cev::KeyCode::Char(c) => Key::Char(c),
         cev::KeyCode::Enter => Key::Enter,
         cev::KeyCode::Tab => Key::Tab,
+        // BackTab *is* Shift+Tab — `TuiRenderer::translate_key` adds
+        // `Modifiers::SHIFT` so apps can match `Key::Tab` + shift the
+        // same way they would on the web.
+        cev::KeyCode::BackTab => Key::Tab,
         cev::KeyCode::Backspace => Key::Backspace,
         cev::KeyCode::Delete => Key::Delete,
+        cev::KeyCode::Insert => Key::Insert,
+        cev::KeyCode::CapsLock => Key::CapsLock,
         cev::KeyCode::Esc => Key::Escape,
         cev::KeyCode::Up => Key::ArrowUp,
         cev::KeyCode::Down => Key::ArrowDown,
@@ -2488,6 +2601,27 @@ struct TermBuffer {
     /// the target coordinate lies outside the top clip. Empty stack = no
     /// clip beyond the natural buffer bounds.
     clip_stack: Vec<ClipRect>,
+}
+
+/// Marker stored in the cell *after* a double-width glyph. The leading
+/// cell holds the wide `char`; this one tells the flush paths the column
+/// is covered by its left neighbour so nothing extra must be printed.
+/// `'\0'` can never come from `draw_text` (zero-width chars are skipped),
+/// so the marker is unambiguous.
+const WIDE_CONT: char = '\0';
+
+/// Terminal cells occupied by `ch`: 2 for wide glyphs (CJK, emoji),
+/// 0 for combining marks / control chars, 1 for everything else.
+#[inline]
+pub(crate) fn char_cells(ch: char) -> usize {
+    use unicode_width::UnicodeWidthChar;
+    ch.width().unwrap_or(0)
+}
+
+/// Display width of `s` in terminal cells (sum of [`char_cells`]).
+#[inline]
+pub(crate) fn text_cells(s: &str) -> usize {
+    s.chars().map(char_cells).sum()
 }
 
 #[derive(Copy, Clone, PartialEq)]
@@ -2595,12 +2729,45 @@ impl TermBuffer {
     }
 
     fn draw_text(&mut self, x: i32, y: i32, text: &str, fg: Color, bg: Option<Color>) {
-        for (i, ch) in text.chars().enumerate() {
-            if let Some(cell) = self.cell_mut(x + i as i32, y) {
-                cell.ch = ch;
-                cell.fg = fg;
-                if let Some(b) = bg {
-                    cell.bg = b;
+        let mut cx = x;
+        for ch in text.chars() {
+            match char_cells(ch) {
+                // Combining marks / control chars: no cell of their own.
+                // (No grapheme clustering — the mark is dropped rather
+                // than corrupting column accounting.)
+                0 => {}
+                2 => {
+                    // A wide glyph needs both cells writable (in-buffer
+                    // *and* in-clip); half a CJK glyph rendered at a clip
+                    // edge is worse than a blank, so degrade to spaces
+                    // when the pair doesn't fit.
+                    let fits = self.cell_mut(cx, y).is_some() && self.cell_mut(cx + 1, y).is_some();
+                    for dx in 0..2 {
+                        if let Some(cell) = self.cell_mut(cx + dx, y) {
+                            cell.ch = match (fits, dx) {
+                                (true, 0) => ch,
+                                (true, _) => WIDE_CONT,
+                                (false, _) => ' ',
+                            };
+                            cell.fg = fg;
+                            if let Some(b) = bg {
+                                cell.bg = b;
+                            }
+                        }
+                    }
+                    cx += 2;
+                    continue;
+                }
+                _ => {
+                    if let Some(cell) = self.cell_mut(cx, y) {
+                        cell.ch = ch;
+                        cell.fg = fg;
+                        if let Some(b) = bg {
+                            cell.bg = b;
+                        }
+                    }
+                    cx += 1;
+                    continue;
                 }
             }
         }
@@ -2735,17 +2902,41 @@ impl TermBuffer {
         }
     }
 
-    fn flush(&self, out: &mut Stdout) -> io::Result<()> {
+    fn flush<W: Write>(&self, out: &mut W) -> io::Result<()> {
         let mut cur_fg: Option<Color> = None;
         let mut cur_bg: Option<Color> = None;
         let mut cur_reverse = false;
         queue!(out, SetAttribute(Attribute::Reset))?;
         for y in 0..self.rows {
             queue!(out, cursor::MoveTo(0, y as u16))?;
-            for x in 0..self.cols {
+            let mut x = 0;
+            while x < self.cols {
                 let cell = self.cells[y * self.cols + x];
                 apply_cell_colors(out, &mut cur_fg, &mut cur_bg, &mut cur_reverse, cell)?;
-                queue!(out, Print(cell.ch))?;
+                if cell.ch == WIDE_CONT {
+                    // Orphaned continuation (its wide lead was painted
+                    // over) — print a blank so the column isn't left to
+                    // whatever the terminal had. Covered continuations
+                    // never reach here: the lead's branch advances by 2.
+                    queue!(out, Print(' '))?;
+                    x += 1;
+                    continue;
+                }
+                let wide = char_cells(cell.ch) == 2;
+                let covered =
+                    wide && x + 1 < self.cols && self.cells[y * self.cols + x + 1].ch == WIDE_CONT;
+                if wide && !covered {
+                    // Clipped wide glyph: the next column belongs to
+                    // another cell, so printing the glyph would shift
+                    // the rest of the row. Blank this column instead.
+                    queue!(out, Print(' '))?;
+                    x += 1;
+                } else {
+                    // The terminal cursor advances by the glyph's full
+                    // width, matching the `x` step.
+                    queue!(out, Print(cell.ch))?;
+                    x += if wide { 2 } else { 1 };
+                }
             }
         }
         queue!(out, SetAttribute(Attribute::Reset))?;
@@ -2755,7 +2946,7 @@ impl TermBuffer {
     /// Write only the cells that differ from `previous`. Cursor movement
     /// jumps directly to each changed cell with `MoveTo`, avoiding the
     /// row-by-row sweep `flush` does.
-    fn flush_diff(&self, previous: &TermBuffer, out: &mut Stdout) -> io::Result<()> {
+    fn flush_diff<W: Write>(&self, previous: &TermBuffer, out: &mut W) -> io::Result<()> {
         debug_assert_eq!(self.cols, previous.cols);
         debug_assert_eq!(self.rows, previous.rows);
 
@@ -2766,18 +2957,62 @@ impl TermBuffer {
         queue!(out, SetAttribute(Attribute::Reset))?;
 
         for y in 0..self.rows {
-            for x in 0..self.cols {
+            let mut x = 0;
+            while x < self.cols {
                 let index = y * self.cols + x;
                 let new_cell = self.cells[index];
-                if new_cell == previous.cells[index] {
+                if new_cell.ch == WIDE_CONT {
+                    // Orphaned continuation — its wide lead was painted
+                    // over by a narrow glyph, so no other branch repaints
+                    // this column (covered continuations never reach
+                    // here: the lead's branch advances by 2). Mirror
+                    // `flush` and blank it, but only when the column can
+                    // actually differ on screen: either the cell changed,
+                    // or the previous frame had it covered by a wide lead
+                    // (printing a narrow glyph over half a wide one
+                    // leaves terminal-specific garbage in the other half).
+                    let prev_cell = previous.cells[index];
+                    let was_covered = prev_cell.ch == WIDE_CONT
+                        && x > 0
+                        && char_cells(previous.cells[index - 1].ch) == 2;
+                    if new_cell != prev_cell || was_covered {
+                        if cursor_at != Some((x, y)) {
+                            queue!(out, cursor::MoveTo(x as u16, y as u16))?;
+                        }
+                        apply_cell_colors(out, &mut cur_fg, &mut cur_bg, &mut cur_reverse, new_cell)?;
+                        queue!(out, Print(' '))?;
+                        cursor_at = Some((x + 1, y));
+                    }
+                    x += 1;
+                    continue;
+                }
+                let wide = char_cells(new_cell.ch) == 2;
+                let covered = wide && x + 1 < self.cols && self.cells[index + 1].ch == WIDE_CONT;
+                let span = if covered { 2 } else { 1 };
+                // A wide glyph spans two columns, so a change in *either*
+                // half must repaint the pair — comparing only the lead
+                // would leave half-stale glyphs on screen.
+                let mut changed = new_cell != previous.cells[index];
+                if covered {
+                    changed |= self.cells[index + 1] != previous.cells[index + 1];
+                }
+                if !changed {
+                    x += span;
                     continue;
                 }
                 if cursor_at != Some((x, y)) {
                     queue!(out, cursor::MoveTo(x as u16, y as u16))?;
                 }
                 apply_cell_colors(out, &mut cur_fg, &mut cur_bg, &mut cur_reverse, new_cell)?;
-                queue!(out, Print(new_cell.ch))?;
-                cursor_at = Some((x + 1, y));
+                if wide && !covered {
+                    // Clipped wide glyph — blank the column rather than
+                    // shifting the rest of the row right.
+                    queue!(out, Print(' '))?;
+                } else {
+                    queue!(out, Print(new_cell.ch))?;
+                }
+                cursor_at = Some((x + span, y));
+                x += span;
             }
         }
         queue!(out, SetAttribute(Attribute::Reset))?;
@@ -2791,8 +3026,8 @@ impl TermBuffer {
 /// Cells may carry semi-transparent colours (`alpha < 255`). Terminals
 /// can't render partial transparency, so we composite against the
 /// terminal default (black) and emit an opaque RGB triplet instead.
-fn apply_cell_colors(
-    out: &mut Stdout,
+fn apply_cell_colors<W: Write>(
+    out: &mut W,
     cur_fg: &mut Option<Color>,
     cur_bg: &mut Option<Color>,
     cur_reverse: &mut bool,
@@ -3074,8 +3309,11 @@ fn paint_border_gradient(
 /// word survives — `"foo bar baz"` → `"foo bar "`, `"foo"` → `""`.
 fn delete_last_word(s: &str) -> String {
     let trimmed = s.trim_end();
-    match trimmed.rfind(char::is_whitespace) {
-        Some(idx) => trimmed[..=idx].to_string(),
+    // `char_indices` (not `rfind` + `..=idx`) because the whitespace
+    // may be multi-byte — NBSP, U+2000.., ideographic space — and a
+    // byte-index `..=idx` slice would split it mid-char and panic.
+    match trimmed.char_indices().rfind(|(_, c)| c.is_whitespace()) {
+        Some((idx, ws)) => trimmed[..idx + ws.len_utf8()].to_string(),
         None => String::new(),
     }
 }
@@ -3218,66 +3456,77 @@ where
         .set_host_runtime(Box::new(host.clone()));
 
     reconciler.mount(component(app));
-    reconciler.renderer_mut().paint()?;
 
-    loop {
-        // 0) Frame-pacing gate: while an animation callback is queued,
-        //    instruct the renderer to shorten its next poll by the
-        //    time already spent in this iteration. Lets a 60 Hz
-        //    animation stay at 60 Hz instead of slipping to ~52 by
-        //    paying full `poll_timeout` + work_time per frame.
-        //    Parked timers don't frame-pace — they clamp the poll to
-        //    their deadline instead, so a 1 s `use_timeout` costs one
-        //    wake-up rather than sixty.
-        {
-            let renderer = reconciler.renderer_mut();
-            renderer.set_paced_frame_pending(host.has_pending());
-            renderer.set_next_timer_deadline(host.next_deadline());
-        }
+    // The loop body runs inside a closure so that *any* early `?`
+    // return (a paint error mid-session) still falls through to
+    // `shutdown()` below — otherwise the user's shell would be left in
+    // raw mode / the alternate screen. `shutdown` is idempotent
+    // best-effort teardown, so the happy path is unchanged.
+    let mut run = || -> Result<(), LaunchError> {
+        reconciler.renderer_mut().paint()?;
 
-        // 1) Synchronous tick: drain queued host events + blocking lanes
-        //    (SYNC / INPUT_CONTINUOUS / DEFAULT / RETRY). This always runs
-        //    every loop turn so user input has the smallest possible
-        //    latency.
-        reconciler.tick();
+        loop {
+            // 0) Frame-pacing gate: while an animation callback is queued,
+            //    instruct the renderer to shorten its next poll by the
+            //    time already spent in this iteration. Lets a 60 Hz
+            //    animation stay at 60 Hz instead of slipping to ~52 by
+            //    paying full `poll_timeout` + work_time per frame.
+            //    Parked timers don't frame-pace — they clamp the poll to
+            //    their deadline instead, so a 1 s `use_timeout` costs one
+            //    wake-up rather than sixty.
+            {
+                let renderer = reconciler.renderer_mut();
+                renderer.set_paced_frame_pending(host.has_pending());
+                renderer.set_next_timer_deadline(host.next_deadline());
+            }
 
-        // 2) Concurrent slice: drain TRANSITION / IDLE lanes within
-        //    `concurrent_budget`. Anything that doesn't fit gets retried
-        //    on the next loop turn, after the next `tick` polls events
-        //    again — that's how a long transition can be preempted by
-        //    fresh input.
-        if reconciler.has_concurrent_work() {
-            let budget = kou_core::WorkBudget::for_duration(concurrent_budget);
-            reconciler.tick_concurrent(budget);
-        }
+            // 1) Synchronous tick: drain queued host events + blocking lanes
+            //    (SYNC / INPUT_CONTINUOUS / DEFAULT / RETRY). This always runs
+            //    every loop turn so user input has the smallest possible
+            //    latency.
+            reconciler.tick();
 
-        // 3) Drain queued host callbacks (animation frames, debounced
-        //    timers, …). A callback typically calls a setter, which marks
-        //    a scope dirty.
-        //
-        //    We then call `flush_pending` — **not** `tick` — to apply
-        //    those dirty updates before paint. `tick` would re-enter
-        //    `poll_events`, blocking for another full `poll_timeout`;
-        //    that turns a 60 Hz animation into a 30 Hz one because each
-        //    frame would wait the poll twice. `flush_pending` reuses the
-        //    same poll cycle.
-        let callbacks = host.drain();
-        let callbacks_ran = !callbacks.is_empty();
-        for cb in callbacks {
-            cb();
-        }
-        if callbacks_ran {
-            reconciler.flush_pending();
-        }
+            // 2) Concurrent slice: drain TRANSITION / IDLE lanes within
+            //    `concurrent_budget`. Anything that doesn't fit gets retried
+            //    on the next loop turn, after the next `tick` polls events
+            //    again — that's how a long transition can be preempted by
+            //    fresh input.
+            if reconciler.has_concurrent_work() {
+                let budget = kou_core::WorkBudget::for_duration(concurrent_budget);
+                reconciler.tick_concurrent(budget);
+            }
 
-        if reconciler.renderer().should_quit() {
-            break;
+            // 3) Drain queued host callbacks (animation frames, debounced
+            //    timers, …). A callback typically calls a setter, which marks
+            //    a scope dirty.
+            //
+            //    We then call `flush_pending` — **not** `tick` — to apply
+            //    those dirty updates before paint. `tick` would re-enter
+            //    `poll_events`, blocking for another full `poll_timeout`;
+            //    that turns a 60 Hz animation into a 30 Hz one because each
+            //    frame would wait the poll twice. `flush_pending` reuses the
+            //    same poll cycle.
+            let callbacks = host.drain();
+            let callbacks_ran = !callbacks.is_empty();
+            for cb in callbacks {
+                cb();
+            }
+            if callbacks_ran {
+                reconciler.flush_pending();
+            }
+
+            if reconciler.renderer().should_quit() {
+                break;
+            }
+            if reconciler.renderer().dirty {
+                reconciler.renderer_mut().paint()?;
+            }
         }
-        if reconciler.renderer().dirty {
-            reconciler.renderer_mut().paint()?;
-        }
-    }
-    reconciler.renderer_mut().shutdown()
+        Ok(())
+    };
+    let result = run();
+    let shutdown = reconciler.renderer_mut().shutdown();
+    result.and(shutdown)
 }
 
 // ── Pixmap painting ────────────────────────────────────────────────────────
@@ -3616,4 +3865,287 @@ fn install_panic_hook(options: &LaunchOptions) {
             previous(info);
         }));
     });
+}
+
+#[cfg(test)]
+mod wide_char_tests {
+    use super::*;
+
+    fn ch_at(buf: &TermBuffer, x: usize, y: usize) -> char {
+        buf.cells[y * buf.cols + x].ch
+    }
+
+    #[test]
+    fn char_and_text_cells() {
+        assert_eq!(char_cells('a'), 1);
+        assert_eq!(char_cells('日'), 2);
+        assert_eq!(char_cells('😀'), 2);
+        assert_eq!(char_cells('\u{0301}'), 0); // combining acute
+        assert_eq!(text_cells("日aб"), 4);
+        assert_eq!(text_cells(""), 0);
+    }
+
+    #[test]
+    fn draw_text_marks_wide_continuations() {
+        let mut buf = TermBuffer::new(10, 1);
+        buf.draw_text(0, 0, "日aé", Color::WHITE, None);
+        assert_eq!(ch_at(&buf, 0, 0), '日');
+        assert_eq!(ch_at(&buf, 1, 0), WIDE_CONT);
+        assert_eq!(ch_at(&buf, 2, 0), 'a');
+        assert_eq!(ch_at(&buf, 3, 0), 'é');
+        assert_eq!(ch_at(&buf, 4, 0), ' '); // untouched default
+    }
+
+    #[test]
+    fn wide_glyph_clipped_at_buffer_edge_degrades_to_space() {
+        let mut buf = TermBuffer::new(3, 1);
+        // 'a' then '日' starting at the last column — the wide glyph
+        // can't fit, so its visible half must blank out, not bleed.
+        buf.draw_text(0, 0, "ab日", Color::WHITE, None);
+        assert_eq!(ch_at(&buf, 0, 0), 'a');
+        assert_eq!(ch_at(&buf, 1, 0), 'b');
+        assert_eq!(ch_at(&buf, 2, 0), ' ');
+    }
+
+    #[test]
+    fn wide_glyph_clipped_by_clip_rect_degrades_to_space() {
+        let mut buf = TermBuffer::new(10, 1);
+        buf.push_clip(ClipRect {
+            x: 0,
+            y: 0,
+            w: 3,
+            h: 1,
+        });
+        buf.draw_text(0, 0, "ab日", Color::WHITE, None);
+        buf.pop_clip();
+        assert_eq!(ch_at(&buf, 0, 0), 'a');
+        assert_eq!(ch_at(&buf, 1, 0), 'b');
+        assert_eq!(ch_at(&buf, 2, 0), ' ');
+        assert_eq!(ch_at(&buf, 3, 0), ' ');
+    }
+
+    #[test]
+    fn zero_width_chars_take_no_cell() {
+        let mut buf = TermBuffer::new(10, 1);
+        buf.draw_text(0, 0, "e\u{0301}x", Color::WHITE, None);
+        assert_eq!(ch_at(&buf, 0, 0), 'e');
+        assert_eq!(ch_at(&buf, 1, 0), 'x');
+    }
+
+    #[test]
+    fn narrow_text_layout_unchanged() {
+        let mut buf = TermBuffer::new(10, 1);
+        buf.draw_text(2, 0, "hi", Color::WHITE, None);
+        assert_eq!(ch_at(&buf, 2, 0), 'h');
+        assert_eq!(ch_at(&buf, 3, 0), 'i');
+    }
+
+    /// Printable payload of a flush: the raw stream minus the CSI
+    /// escape sequences (`MoveTo`, SGR colours, …) — what would land
+    /// in visible cells.
+    fn printable(bytes: &[u8]) -> String {
+        let s = String::from_utf8_lossy(bytes);
+        let mut out = String::new();
+        let mut chars = s.chars();
+        while let Some(c) = chars.next() {
+            if c != '\x1b' {
+                out.push(c);
+                continue;
+            }
+            if chars.next() == Some('[') {
+                // CSI: parameter/intermediate bytes end at the first
+                // final byte in `@`..=`~`.
+                for c2 in chars.by_ref() {
+                    if ('\u{40}'..='\u{7e}').contains(&c2) {
+                        break;
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn flush_diff_blanks_orphaned_wide_continuation() {
+        let mut prev = TermBuffer::new(4, 1);
+        prev.draw_text(0, 0, "日", Color::WHITE, None);
+        let mut next = TermBuffer::new(4, 1);
+        next.draw_text(0, 0, "日", Color::WHITE, None);
+        // Overwrite the lead with a narrow glyph, orphaning the
+        // continuation cell at x=1 (same colours as before, so a pure
+        // cell comparison would miss the half-stale glyph).
+        next.cells[0].ch = 'a';
+        let mut out: Vec<u8> = Vec::new();
+        next.flush_diff(&prev, &mut out).unwrap();
+        assert_eq!(printable(&out), "a ");
+    }
+
+    #[test]
+    fn flush_diff_skips_unchanged_covered_pair() {
+        let mut prev = TermBuffer::new(4, 1);
+        prev.draw_text(0, 0, "日", Color::WHITE, None);
+        let mut next = TermBuffer::new(4, 1);
+        next.draw_text(0, 0, "日", Color::WHITE, None);
+        let mut out: Vec<u8> = Vec::new();
+        next.flush_diff(&prev, &mut out).unwrap();
+        assert_eq!(printable(&out), "");
+    }
+
+    #[test]
+    fn flush_diff_skips_unchanged_orphan() {
+        let mut prev = TermBuffer::new(4, 1);
+        prev.draw_text(0, 0, "日", Color::WHITE, None);
+        prev.cells[0].ch = 'a';
+        let mut next = TermBuffer::new(4, 1);
+        next.draw_text(0, 0, "日", Color::WHITE, None);
+        next.cells[0].ch = 'a';
+        // The orphan was already blanked by the previous flush — no
+        // spurious repaint this frame.
+        let mut out: Vec<u8> = Vec::new();
+        next.flush_diff(&prev, &mut out).unwrap();
+        assert_eq!(printable(&out), "");
+    }
+}
+
+#[cfg(test)]
+mod delete_last_word_tests {
+    use super::*;
+
+    #[test]
+    fn readline_semantics() {
+        assert_eq!(delete_last_word("foo bar baz"), "foo bar ");
+        assert_eq!(delete_last_word("foo bar "), "foo ");
+        assert_eq!(delete_last_word("foo"), "");
+        assert_eq!(delete_last_word(""), "");
+    }
+
+    #[test]
+    fn multibyte_whitespace_does_not_panic() {
+        // NBSP / em-space / ideographic space are multi-byte: slicing
+        // at `byte_idx + 1` used to split the char and panic.
+        assert_eq!(delete_last_word("foo\u{a0}bar"), "foo\u{a0}");
+        assert_eq!(delete_last_word("foo\u{2003}bar"), "foo\u{2003}");
+        assert_eq!(delete_last_word("foo\u{3000}bar"), "foo\u{3000}");
+    }
+}
+
+#[cfg(test)]
+mod key_translation_tests {
+    use super::*;
+
+    #[test]
+    fn insert_capslock_backtab_map_to_named_keys() {
+        assert_eq!(translate_key(cev::KeyCode::Insert), Key::Insert);
+        assert_eq!(translate_key(cev::KeyCode::CapsLock), Key::CapsLock);
+        assert_eq!(translate_key(cev::KeyCode::BackTab), Key::Tab);
+    }
+
+    #[test]
+    fn meta_and_hyper_modifiers_translate() {
+        let mods = translate_modifiers(cev::KeyModifiers::META | cev::KeyModifiers::HYPER);
+        assert!(mods.contains(Modifiers::META));
+        assert!(mods.contains(Modifiers::HYPER));
+        let cmd = translate_modifiers(cev::KeyModifiers::SUPER);
+        assert!(cmd.contains(Modifiers::META));
+    }
+}
+
+#[cfg(test)]
+mod renderer_state_tests {
+    use super::*;
+
+    fn renderer() -> TuiRenderer {
+        let mut r = TuiRenderer::new_headless(LaunchOptions::default());
+        r.ensure_root().expect("root node");
+        r
+    }
+
+    fn add_div(r: &mut TuiRenderer, id: HostId, parent: HostId, style: Style) {
+        r.apply_one(&Mutation::CreateElement {
+            id,
+            tag: ElementTag::Div,
+            namespace: None,
+        });
+        r.apply_one(&Mutation::SetStyle {
+            id,
+            style: Box::new(style),
+        });
+        r.apply_one(&Mutation::AppendChild { parent, child: id });
+    }
+
+    #[test]
+    fn bounding_rect_accumulates_ancestor_offsets() {
+        let mut r = renderer();
+        // Root is flex-col: a 3-row spacer pushes the container down,
+        // so the nested child's *viewport* position (0, 3) differs from
+        // its parent-relative taffy location (0, 0).
+        add_div(&mut r, 1, ROOT_ID, Style::flex_col().width(10.0).height(3.0));
+        add_div(&mut r, 2, ROOT_ID, Style::flex_col().width(10.0).height(5.0));
+        add_div(&mut r, 3, 2, Style::flex_col().width(4.0).height(1.0));
+        r.compute_layout().expect("layout");
+
+        let rect = r.bounding_rect(3).expect("rect");
+        assert_eq!((rect.x, rect.y), (0.0, 3.0));
+        assert_eq!((rect.width, rect.height), (4.0, 1.0));
+    }
+
+    #[test]
+    fn bounding_rect_subtracts_ancestor_scroll() {
+        let mut r = renderer();
+        let mut container = Style::flex_col().width(10.0).height(3.0);
+        container.overflow = kou_style::Overflow::Scroll;
+        add_div(&mut r, 1, ROOT_ID, container);
+        add_div(&mut r, 2, 1, Style::flex_col().width(10.0).height(1.0));
+        add_div(&mut r, 3, 1, Style::flex_col().width(10.0).height(1.0));
+        add_div(&mut r, 4, 1, Style::flex_col().width(10.0).height(1.0));
+        r.compute_layout().expect("layout");
+        r.auto_scroll.insert(1, (0.0, 2.0));
+
+        // Third row sits at y=2 inside the container; scrolled down by
+        // 2 it lands back on the container's top edge — the same
+        // translation `draw_node` / `hit_test_rec` apply.
+        let rect = r.bounding_rect(4).expect("rect");
+        assert_eq!((rect.x, rect.y), (0.0, 0.0));
+    }
+
+    #[test]
+    fn replace_with_sibling_already_under_same_parent() {
+        let mut r = renderer();
+        // children: [1, 2, 3]; replacing 3 with 1 makes the retain drop
+        // *two* entries (1's old slot and 3 itself) — the insertion
+        // index captured before the retain used to overshoot the list
+        // and panic in `Vec::insert`.
+        add_div(&mut r, 1, ROOT_ID, Style::flex_col());
+        add_div(&mut r, 2, ROOT_ID, Style::flex_col());
+        add_div(&mut r, 3, ROOT_ID, Style::flex_col());
+        r.apply_one(&Mutation::ReplaceWith {
+            id: 3,
+            replacement: 1,
+        });
+
+        assert_eq!(r.nodes[&ROOT_ID].children, vec![2, 1]);
+        assert!(!r.nodes.contains_key(&3));
+        assert_eq!(r.nodes[&1].parent, Some(ROOT_ID));
+    }
+
+    #[test]
+    fn replace_with_fresh_node_keeps_slot() {
+        let mut r = renderer();
+        add_div(&mut r, 1, ROOT_ID, Style::flex_col());
+        add_div(&mut r, 2, ROOT_ID, Style::flex_col());
+        add_div(&mut r, 3, ROOT_ID, Style::flex_col());
+        r.apply_one(&Mutation::CreateElement {
+            id: 9,
+            tag: ElementTag::Div,
+            namespace: None,
+        });
+        r.apply_one(&Mutation::ReplaceWith {
+            id: 2,
+            replacement: 9,
+        });
+
+        assert_eq!(r.nodes[&ROOT_ID].children, vec![1, 9, 3]);
+        assert_eq!(r.nodes[&9].parent, Some(ROOT_ID));
+        assert!(!r.nodes.contains_key(&2));
+    }
 }

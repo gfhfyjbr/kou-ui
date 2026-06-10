@@ -135,20 +135,18 @@ impl History for MemoryHistory {
     }
 }
 
-/// Ensure paths start with `/` and never have a trailing `/` past the
-/// root. Empty input becomes `/`.
-fn canonicalise(path: &str) -> String {
-    if path.is_empty() {
-        return "/".to_owned();
-    }
+/// Ensure paths start with `/`, collapse runs of `/`, and never end with a
+/// trailing `/` past the root. Empty input becomes `/`. Mirrors the
+/// matcher's `split_segments`, which drops empty segments — so two paths
+/// that match the same routes canonicalise to the same string.
+pub(crate) fn canonicalise(path: &str) -> String {
     let mut out = String::with_capacity(path.len() + 1);
-    if !path.starts_with('/') {
-        out.push('/');
-    }
-    out.push_str(path);
-    // Strip trailing slash unless the whole string is just "/".
-    if out.len() > 1 && out.ends_with('/') {
-        out.pop();
+    out.push('/');
+    for seg in path.split('/').filter(|seg| !seg.is_empty()) {
+        if out.len() > 1 {
+            out.push('/');
+        }
+        out.push_str(seg);
     }
     out
 }
@@ -223,5 +221,19 @@ mod tests {
         assert_eq!(h.current(), "/home");
         h.push("about/");
         assert_eq!(h.current(), "/about");
+    }
+
+    #[test]
+    fn canonicalise_strips_repeated_and_internal_slashes() {
+        // Regression: only one trailing slash was stripped and internal
+        // `//` survived, producing duplicate history entries and breaking
+        // exact-match active links.
+        assert_eq!(canonicalise("/a//"), "/a");
+        assert_eq!(canonicalise("/a///"), "/a");
+        assert_eq!(canonicalise("/a//b"), "/a/b");
+        assert_eq!(canonicalise("a//b///c/"), "/a/b/c");
+        assert_eq!(canonicalise("//"), "/");
+        assert_eq!(canonicalise(""), "/");
+        assert_eq!(canonicalise("/"), "/");
     }
 }

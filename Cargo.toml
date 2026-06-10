@@ -58,6 +58,7 @@ bitflags   = "2.6"
 taffy      = "0.10"
 crossterm  = "0.29"
 thiserror  = "2.0"
+unicode-width = "0.2"
 
 [profile.dev]
 opt-level = 0

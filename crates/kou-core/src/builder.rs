@@ -17,7 +17,7 @@ use kou_events::{DomEvent, EventKind};
 use kou_renderer::{AttrName, AttrValue, ElementTag, HostId, ListenerOptions, PropMode};
 use kou_style::{AlignContent, AlignItems, BorderStyle, Color, Dimension, JustifyContent, Style};
 
-use crate::element::{Element, EventHandler, HostElement, PortalTarget};
+use crate::element::{Element, EventCallback, EventHandler, HostElement, PortalTarget};
 use crate::node_ref::NodeRef;
 
 // ── User-agent default styles ─────────────────────────────────────────────
@@ -274,12 +274,22 @@ impl<T: ElementType> ElementBuilder<T> {
     /// CSS custom property — `style_var("foo", "1rem")` writes
     /// `--foo: 1rem`. Wraps [`ElementBuilder::style_prop`].
     pub fn style_var(self, name: &'static str, value: impl Into<String>) -> Self {
-        let raw = format!("--{name}");
-        // CSS variable names are usually static strings in user code;
-        // we leak once per unique name so the property name stays
-        // `&'static str` for the [`Mutation::SetStyleProperty`] payload.
-        let leaked: &'static str = Box::leak(raw.into_boxed_str());
-        self.style_prop(leaked, value)
+        // CSS variable names are usually static strings in user code; the
+        // `--name` form is interned so we leak exactly once per unique name
+        // (not per call — components re-render every frame) while the
+        // property name stays `&'static str` for the
+        // [`Mutation::SetStyleProperty`] payload.
+        thread_local! {
+            static VAR_NAMES: std::cell::RefCell<rustc_hash::FxHashMap<&'static str, &'static str>> =
+                std::cell::RefCell::new(rustc_hash::FxHashMap::default());
+        }
+        let interned = VAR_NAMES.with(|names| {
+            *names
+                .borrow_mut()
+                .entry(name)
+                .or_insert_with(|| Box::leak(format!("--{name}").into_boxed_str()))
+        });
+        self.style_prop(interned, value)
     }
 
     pub fn child(mut self, child: impl IntoElement) -> Self {
@@ -298,7 +308,7 @@ impl<T: ElementType> ElementBuilder<T> {
         self
     }
 
-    pub fn on(mut self, kind: EventKind, callback: Rc<dyn Fn(&DomEvent<HostId>)>) -> Self {
+    pub fn on(mut self, kind: EventKind, callback: EventCallback) -> Self {
         self.inner.listeners.push(EventHandler {
             kind,
             callback,
@@ -323,8 +333,10 @@ impl<T: ElementType> ElementBuilder<T> {
     where
         F: Fn(&DomEvent<HostId>) + 'static,
     {
-        let mut options = ListenerOptions::default();
-        options.passive = true;
+        let options = ListenerOptions {
+            passive: true,
+            ..Default::default()
+        };
         self.on_with(kind, options, cb)
     }
 
@@ -332,8 +344,10 @@ impl<T: ElementType> ElementBuilder<T> {
     where
         F: Fn(&DomEvent<HostId>) + 'static,
     {
-        let mut options = ListenerOptions::default();
-        options.capture = true;
+        let options = ListenerOptions {
+            capture: true,
+            ..Default::default()
+        };
         self.on_with(kind, options, cb)
     }
 
@@ -341,8 +355,10 @@ impl<T: ElementType> ElementBuilder<T> {
     where
         F: Fn(&DomEvent<HostId>) + 'static,
     {
-        let mut options = ListenerOptions::default();
-        options.once = true;
+        let options = ListenerOptions {
+            once: true,
+            ..Default::default()
+        };
         self.on_with(kind, options, cb)
     }
 

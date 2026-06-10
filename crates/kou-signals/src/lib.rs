@@ -2,10 +2,13 @@
 //!
 //! Signals are an **opt-in** complement to the hook-based default. Where
 //! `use_state` re-renders the whole component on every change, a signal
-//! only wakes the *specific* scopes that called `.get()` on it during their
-//! last render. Coupled with [`Lane`](kou_core::Lane), signals make
-//! transition-style UIs cheap to author without giving up the React-shaped
-//! programming model.
+//! only wakes the *specific* scopes that have called `.get()` on it. A
+//! subscription lasts from the first `.get()` until the scope unmounts —
+//! it is *not* refreshed per render, so a scope that read the signal once
+//! keeps being woken even if a later render skips the read. Dead scopes
+//! are pruned lazily on notify. Coupled with [`Lane`](kou_core::Lane),
+//! signals make transition-style UIs cheap to author without giving up the
+//! React-shaped programming model.
 //!
 //! ```ignore
 //! use kou_signals::use_signal;
@@ -38,8 +41,9 @@ use kou_core::{
 /// Inner state of a signal, shared between every clone.
 struct SignalCore<T> {
     value: RefCell<T>,
-    /// Scopes that have read this signal during their last render and should
-    /// be re-rendered when it changes.
+    /// Scopes that have read this signal via `.get()` and should be
+    /// re-rendered when it changes. Entries persist until the scope
+    /// unmounts; dead scopes are pruned lazily during [`Signal::notify`].
     subscribers: RefCell<FxHashSet<ScopeId>>,
 }
 
@@ -127,8 +131,22 @@ impl<T: 'static> Signal<T> {
         // mutates dirty bookkeeping (a notify can transitively schedule
         // more signals).
         let subs: Vec<ScopeId> = self.core.subscribers.borrow().iter().copied().collect();
+        // Prune subscribers whose scope has unmounted — without this a
+        // long-lived signal accumulates dead ScopeIds unboundedly.
+        let mut dead: Vec<ScopeId> = Vec::new();
         for scope in subs {
-            self.runtime.mark_dirty_with_lane(scope, lane);
+            let alive = self.runtime.inner.borrow().scopes.contains_key(scope);
+            if alive {
+                self.runtime.mark_dirty_with_lane(scope, lane);
+            } else {
+                dead.push(scope);
+            }
+        }
+        if !dead.is_empty() {
+            let mut subscribers = self.core.subscribers.borrow_mut();
+            for scope in dead {
+                subscribers.remove(&scope);
+            }
         }
     }
 
@@ -303,6 +321,27 @@ mod tests {
             sig.set(7);
         });
         assert!(rt.inner.borrow().has_concurrent_work());
+    }
+
+    /// Dead scopes are pruned from the subscriber set on notify — a
+    /// long-lived signal must not accumulate unmounted ScopeIds forever.
+    #[test]
+    fn notify_prunes_dead_subscribers() {
+        let rt = RuntimeHandle::new();
+        let alive = rt.inner.borrow_mut().allocate_scope();
+        let dead = rt.inner.borrow_mut().allocate_scope();
+        let sig = Signal::new_with_runtime(0i32, rt.clone());
+        sig.subscribe(alive);
+        sig.subscribe(dead);
+        assert_eq!(sig.subscriber_count(), 2);
+
+        rt.inner.borrow_mut().deallocate_scope(dead);
+        sig.set(1);
+
+        // The dead scope is gone from the subscriber set; the live one is
+        // still subscribed and was marked dirty.
+        assert_eq!(sig.subscriber_count(), 1);
+        assert!(rt.inner.borrow().has_blocking_work());
     }
 
     /// Empty lane = no notification (defensive: should be unreachable in

@@ -150,6 +150,68 @@ fn use_route_yields_current_path() {
 }
 
 #[test]
+fn use_route_canonicalises_initial_path() {
+    // Regression: the router used to seed its path state with the *raw*
+    // `initial_path` string while the history canonicalised it — so
+    // `use_route()` returned `"about/"` until the first navigation and
+    // exact-match active-link comparisons failed.
+    thread_local! {
+        static OBSERVED: std::cell::RefCell<String> =
+            const { std::cell::RefCell::new(String::new()) };
+    }
+    fn probe() -> Element {
+        let path = use_route();
+        OBSERVED.with(|o| *o.borrow_mut() = path);
+        text("probe")
+    }
+    fn app() -> Element {
+        Router::new(routes![
+            "/about" => probe,
+        ])
+        .initial_path("about/")
+        .build()
+    }
+
+    let mut reconciler = Reconciler::new(NoOpRenderer::new());
+    reconciler.mount(component(app));
+    assert_eq!(
+        OBSERVED.with(|o| o.borrow().clone()),
+        "/about",
+        "use_route must yield the canonicalised initial path",
+    );
+}
+
+#[test]
+fn exact_route_beats_catch_all() {
+    // Regression: the catch-all `/files/*rest` used to outrank the exact
+    // `/files` route, so `/files` rendered the wildcard view.
+    fn files_index() -> Element {
+        div().child(text("files-index")).build()
+    }
+    fn files_catch_all() -> Element {
+        div().child(text("files-catch-all")).build()
+    }
+    fn app() -> Element {
+        Router::new(routes![
+            "/files/*rest" => files_catch_all,
+            "/files" => files_index,
+        ])
+        .initial_path("/files")
+        .build()
+    }
+
+    let mut reconciler = Reconciler::new(NoOpRenderer::new());
+    reconciler.mount(component(app));
+    let mutations = reconciler.renderer_mut().take_mutations();
+    assert!(
+        mutations
+            .iter()
+            .any(|m| matches!(m, Mutation::CreateText { text, .. } if text == "files-index")),
+        "exact /files route must win over the catch-all: {mutations:#?}",
+    );
+}
+
+#[test]
 fn use_navigate_imperatively() {
     // Capture the `navigate` callback as soon as it's rendered, hand it to
     // the outer scope, then trigger a navigation programmatically.

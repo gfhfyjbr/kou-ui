@@ -97,7 +97,7 @@ impl Default for Runtime {
             updates: Vec::new(),
             current_contexts: FxHashMap::default(),
             pending_subscriptions: Vec::new(),
-            host_runtime: DynRuntime(Box::new(SyncRuntime)),
+            host_runtime: DynRuntime(Rc::new(SyncRuntime)),
         }
     }
 }
@@ -110,7 +110,15 @@ impl Runtime {
     /// Install the host's [`SchedulerRuntime`] (replaces the default
     /// [`SyncRuntime`]).
     pub fn set_host_runtime(&mut self, runtime: Box<dyn SchedulerRuntime>) {
-        self.host_runtime = DynRuntime(runtime);
+        self.host_runtime = DynRuntime(Rc::from(runtime));
+    }
+
+    /// Clone of the installed host adapter — lets [`RuntimeHandle`] release
+    /// its borrow on the runtime before invoking the adapter (inline
+    /// runtimes run callbacks immediately, and those callbacks may borrow
+    /// the runtime mutably).
+    pub(crate) fn host_runtime(&self) -> DynRuntime {
+        self.host_runtime.clone()
     }
 
     /// Ask the host to wake the scheduler on its next tick.
@@ -166,6 +174,12 @@ impl Runtime {
     }
 
     /// Enqueue a state update, applying [`current_lane`] to it.
+    ///
+    /// Updates for scopes that no longer exist (a leaked `Setter` clone
+    /// firing after its component unmounted) are dropped immediately —
+    /// `mark_dirty_with_lane` would no-op for them anyway, so the closure
+    /// would otherwise sit in `updates` until an unrelated drain for the
+    /// same lane happened to flow.
     pub fn enqueue_update(&mut self, update: PendingUpdate) {
         let PendingUpdate {
             scope,
@@ -173,6 +187,9 @@ impl Runtime {
             ..
         } = &update;
         let scope = *scope;
+        if !self.scopes.contains_key(scope) {
+            return;
+        }
         let lane = if lane_hint.is_empty() {
             current_lane()
         } else {
@@ -181,29 +198,6 @@ impl Runtime {
         let with_lane = PendingUpdate { lane, ..update };
         self.updates.push(with_lane);
         self.mark_dirty_with_lane(scope, lane);
-    }
-
-    /// Drain pending updates whose lane intersects `mask`, applying each to
-    /// its target slot.
-    pub fn drain_updates_for_lanes(&mut self, mask: Lane) {
-        if self.updates.is_empty() {
-            return;
-        }
-        // Two-pass split: keep updates whose lane is *not* in mask.
-        let mut keep = Vec::with_capacity(self.updates.len());
-        let updates = std::mem::take(&mut self.updates);
-        for u in updates {
-            if u.lane.intersects(mask) {
-                if let Some(scope) = self.scopes.get_mut(u.scope)
-                    && let Some(slot) = scope.hooks.get_slot_mut(u.hook_index)
-                {
-                    (u.apply)(&mut *slot.value);
-                }
-            } else {
-                keep.push(u);
-            }
-        }
-        self.updates = keep;
     }
 
     /// Take the list of scopes with any pending lane in `mask`, clearing
@@ -230,6 +224,20 @@ impl Runtime {
             self.pending_lanes.remove(&scope);
         }
         taken
+    }
+
+    /// Clear the pending bits in `mask` for a single scope, removing the
+    /// entry entirely once no lanes remain. Used by the concurrent loop,
+    /// which pops scopes off the task queue one at a time — clearing the
+    /// whole map there (via [`take_dirty_for_lanes`](Self::take_dirty_for_lanes))
+    /// would strand the tasks still waiting in the queue.
+    pub fn take_dirty_for_scope(&mut self, scope: ScopeId, mask: Lane) {
+        if let Some(pending) = self.pending_lanes.get_mut(&scope) {
+            *pending -= mask;
+            if pending.is_empty() {
+                self.pending_lanes.remove(&scope);
+            }
+        }
     }
 
     /// Has any scope a pending blocking lane?
@@ -269,14 +277,23 @@ impl RuntimeHandle {
     }
 
     /// Ask the host to invoke `callback` on its next event-loop turn.
+    ///
+    /// The adapter is cloned out of the runtime borrow before being invoked:
+    /// inline runtimes ([`crate::scheduler::SyncRuntime`]) run the callback
+    /// immediately, and that callback may need to borrow the runtime
+    /// mutably (e.g. through a setter) — holding the borrow across the call
+    /// would panic with a `BorrowMutError`.
     pub fn request_host_callback(&self, callback: SchedulerCallback) {
-        self.inner.borrow().request_host_callback(callback);
+        let host = self.inner.borrow().host_runtime();
+        host.0.request_callback(callback);
     }
 
     /// Ask the host to invoke `callback` at or after `at` — see
-    /// [`SchedulerRuntime::request_callback_at`].
+    /// [`SchedulerRuntime::request_callback_at`]. The adapter is cloned out
+    /// of the runtime borrow first, same as [`Self::request_host_callback`].
     pub fn request_host_callback_at(&self, at: std::time::Instant, callback: SchedulerCallback) {
-        self.inner.borrow().request_host_callback_at(at, callback);
+        let host = self.inner.borrow().host_runtime();
+        host.0.request_callback_at(at, callback);
     }
 
     /// Whether the installed host runtime defers callbacks to a later loop
@@ -323,6 +340,55 @@ impl RuntimeHandle {
     /// Mark a scope dirty at an explicit lane (signals use this).
     pub fn mark_dirty_with_lane(&self, scope: ScopeId, lane: Lane) {
         self.inner.borrow_mut().mark_dirty_with_lane(scope, lane);
+    }
+
+    /// Apply every pending update whose lane intersects `mask`.
+    ///
+    /// The update closures run **user code** (`Setter::update` takes a
+    /// caller-supplied `FnOnce(&mut T)`), so the runtime borrow must not be
+    /// held across them — a nested setter call inside the closure
+    /// re-borrows the runtime and would otherwise panic with a
+    /// `BorrowMutError`. Instead the target hook slot's payload is moved
+    /// out, the borrow released, the closure applied, and the payload moved
+    /// back. Updates enqueued *during* an application (nested setters) land
+    /// in the queue and are picked up by the same loop, so the drain runs
+    /// to a fixpoint for `mask`.
+    pub fn drain_updates_for_lanes(&self, mask: Lane) {
+        /// Placeholder parked in a hook slot while its real payload is
+        /// checked out for an update application.
+        struct SlotCheckedOut;
+
+        loop {
+            let update = {
+                let mut inner = self.inner.borrow_mut();
+                match inner.updates.iter().position(|u| u.lane.intersects(mask)) {
+                    Some(index) => inner.updates.remove(index),
+                    None => break,
+                }
+            };
+            let payload = {
+                let mut inner = self.inner.borrow_mut();
+                inner
+                    .scopes
+                    .get_mut(update.scope)
+                    .and_then(|scope| scope.hooks.get_slot_mut(update.hook_index))
+                    .map(|slot| std::mem::replace(&mut slot.value, Box::new(SlotCheckedOut)))
+            };
+            // Scope or slot gone (unmounted between enqueue and drain) —
+            // drop the update on the floor, same as the old behaviour.
+            let Some(mut payload) = payload else {
+                continue;
+            };
+            (update.apply)(&mut *payload);
+            let mut inner = self.inner.borrow_mut();
+            if let Some(slot) = inner
+                .scopes
+                .get_mut(update.scope)
+                .and_then(|scope| scope.hooks.get_slot_mut(update.hook_index))
+            {
+                slot.value = payload;
+            }
+        }
     }
 }
 

@@ -126,3 +126,74 @@ fn current_lane_defaults_to_default_outside_transitions() {
     });
     assert_eq!(current_lane(), Lane::DEFAULT);
 }
+
+#[test]
+fn budget_expiry_mid_queue_keeps_remaining_tasks() {
+    // Regression: `tick_concurrent` used to clear *every* scope's pending
+    // concurrent lanes after popping a single task. When the budget expired
+    // before the queue was empty, the remaining tasks were stranded —
+    // `has_concurrent_work()` reported false and they never rendered.
+    use kou_core::div;
+
+    thread_local! {
+        static A_SETTER: Cell<Option<kou_hooks::Setter<i32>>> = const { Cell::new(None) };
+        static B_SETTER: Cell<Option<kou_hooks::Setter<i32>>> = const { Cell::new(None) };
+        static A_RENDERS: Cell<u32> = const { Cell::new(0) };
+        static B_RENDERS: Cell<u32> = const { Cell::new(0) };
+    }
+
+    fn take_setter(
+        slot: &'static std::thread::LocalKey<Cell<Option<kou_hooks::Setter<i32>>>>,
+    ) -> kou_hooks::Setter<i32> {
+        slot.with(|s| {
+            let inner = s.take();
+            s.set(inner.clone());
+            inner
+        })
+        .expect("setter installed after first render")
+    }
+
+    fn slow_a() -> Element {
+        A_RENDERS.with(|c| c.set(c.get() + 1));
+        let (v, set) = use_state(|| 0i32);
+        A_SETTER.with(|s| s.set(Some(set)));
+        // Long enough that the small budget below is guaranteed spent by
+        // the time the loop re-checks it.
+        std::thread::sleep(Duration::from_millis(30));
+        text(format!("a={}", *v))
+    }
+
+    fn b() -> Element {
+        B_RENDERS.with(|c| c.set(c.get() + 1));
+        let (v, set) = use_state(|| 0i32);
+        B_SETTER.with(|s| s.set(Some(set)));
+        text(format!("b={}", *v))
+    }
+
+    fn root() -> Element {
+        div().child(component(slow_a)).child(component(b)).build()
+    }
+
+    A_RENDERS.with(|c| c.set(0));
+    B_RENDERS.with(|c| c.set(0));
+    let mut rec = Reconciler::new(NoOpRenderer::new());
+    rec.mount(component(root));
+    assert_eq!(A_RENDERS.with(|c| c.get()), 1);
+    assert_eq!(B_RENDERS.with(|c| c.get()), 1);
+
+    with_lane(Lane::TRANSITION, || {
+        take_setter(&A_SETTER).set(1);
+        take_setter(&B_SETTER).set(1);
+    });
+
+    // The budget covers exactly one render: A's 30 ms blows through 3 ms,
+    // so the loop yields with B still queued.
+    rec.tick_concurrent(WorkBudget::for_duration(Duration::from_millis(3)));
+    assert_eq!(A_RENDERS.with(|c| c.get()), 2);
+    assert_eq!(B_RENDERS.with(|c| c.get()), 1);
+    // B's pending work must still be visible…
+    assert!(rec.has_concurrent_work());
+    // …and a follow-up tick must pick it up.
+    rec.tick_concurrent(WorkBudget::unlimited());
+    assert_eq!(B_RENDERS.with(|c| c.get()), 2);
+}
